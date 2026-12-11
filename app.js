@@ -38,6 +38,22 @@ const roomNameInput = document.getElementById("room-name-input");
 const notificationButton = document.getElementById("menu-notifications");
 const notificationLabel = document.getElementById("notification-label");
 
+// v2: file sharing + agent management (Supabase Storage in the user's own project)
+const BUCKET = "musetalk-files";
+const MAX_FILE_BYTES = 10 * 1024 * 1024;
+const recipientRow = document.getElementById("recipient-row");
+const fileInput = document.getElementById("file-input");
+const attachBar = document.getElementById("attach-bar");
+const attachName = document.getElementById("attach-name");
+const attachProgress = document.getElementById("attach-progress");
+const agentModal = document.getElementById("agent-modal");
+const agentForm = document.getElementById("agent-form");
+const agentResult = document.getElementById("agent-result");
+const profileModal = document.getElementById("profile-modal");
+let pendingFile = null;
+let profileTarget = null;
+let profileAvatarDraft = null;
+
 const REACTION_EMOJIS = ["👍", "❤️", "😂", "🔥", "🎉", "👀", "💯", "🙏"];
 const ONLINE_WINDOW_MS = 10 * 60 * 1000;
 const LAST_SEEN_WRITE_MS = 5 * 60 * 1000;
@@ -112,7 +128,7 @@ function applyTheme(theme) {
   const next = theme === "light" ? "light" : "dark";
   document.documentElement.dataset.theme = next;
   localStorage.setItem(THEME_KEY, next);
-  document.querySelector('meta[name="theme-color"]').content = next === "light" ? "#606BD8" : "#04050a";
+  document.querySelector('meta[name="theme-color"]').content = next === "light" ? "#E6E9EF" : "#000000";
   for (const button of [document.getElementById("setup-theme"), document.getElementById("chat-theme")]) {
     button.innerHTML = next === "dark" ? sunIcon : moonIcon;
     button.setAttribute("aria-label", next === "dark" ? "Ubah ke mode terang" : "Ubah ke mode gelap");
@@ -128,13 +144,51 @@ function initials(name) {
   return String(name || "?").trim().split(/\s+/).slice(0, 2).map((part) => part.charAt(0)).join("").toUpperCase() || "?";
 }
 
-function avatar(name, size, extraClass = "", singleInitial = false) {
+// UI restyle: colour tone (0-7) per member, presentation only.
+// Uses the member's position in the room so up to 8 members never share a colour.
+function toneOf(name) {
+  const index = currentMembers.findIndex((member) => member.name === name);
+  if (index >= 0) return String(index % 8);
+  let hash = 0;
+  for (const ch of String(name || "?")) hash = (hash * 31 + ch.codePointAt(0)) >>> 0;
+  return String(hash % 8);
+}
+
+function safeImageUrl(value) {
+  try {
+    const url = new URL(String(value || ""));
+    return url.protocol === "https:" ? url.href : "";
+  } catch (_) {
+    return "";
+  }
+}
+
+function avatarUrlOf(name) {
+  const member = currentMembers.find((item) => item && item.name === name);
+  return member ? safeImageUrl(member.avatar) : "";
+}
+
+function avatar(name, size, extraClass = "", singleInitial = false, overrideUrl = null) {
   const item = document.createElement("span");
   item.className = `avatar-fallback avatar-ring-muse ${extraClass}`.trim();
+  item.dataset.tone = toneOf(name);
   item.style.width = `${size}px`;
   item.style.height = `${size}px`;
   item.setAttribute("aria-hidden", "true");
   item.textContent = singleInitial ? initials(name).charAt(0) : initials(name);
+  const src = overrideUrl === null ? avatarUrlOf(name) : safeImageUrl(overrideUrl);
+  if (src) {
+    const img = document.createElement("img");
+    img.className = "avatar-img";
+    img.alt = "";
+    img.loading = "lazy";
+    img.decoding = "async";
+    img.referrerPolicy = "no-referrer";
+    img.src = src;
+    img.addEventListener("error", () => img.remove());
+    item.classList.add("has-photo");
+    item.append(img);
+  }
   return item;
 }
 
@@ -260,10 +314,29 @@ function normalizeDoc(doc) {
   normalized.messages = Array.isArray(normalized.messages) ? normalized.messages : [];
   if (!Array.isArray(normalized.stok)) normalized.stok = [];
   if (!normalized.monitor || typeof normalized.monitor !== "object") normalized.monitor = {};
+  if (!Array.isArray(normalized.removedMembers)) delete normalized.removedMembers;
   normalized.roomName = typeof normalized.roomName === "string" && normalized.roomName.trim()
     ? normalized.roomName.trim().slice(0, 60)
     : "Muse Talk";
   return normalized;
+}
+
+// v2: removed members leave a tombstone {name, token}. bridge.sh can
+// re-add a member it read just before the removal; the tombstone lets every
+// web write purge such a resurrected copy again. A re-added agent with a new
+// token does not match the tombstone.
+function isTombstoned(doc, member) {
+  const stones = doc && Array.isArray(doc.removedMembers) ? doc.removedMembers : [];
+  if (!member || (config && member.name === config.name)) return false;
+  return stones.some((stone) => stone && stone.name === member.name &&
+    String(stone.token || "") === String(member.token || ""));
+}
+
+function purgeTombstoned(doc) {
+  if (!Array.isArray(doc.removedMembers)) return;
+  if (config) doc.removedMembers = doc.removedMembers.filter((stone) => stone && stone.name !== config.name);
+  doc.members = doc.members.filter((member) => !isTombstoned(doc, member));
+  doc.removedMembers = doc.removedMembers.slice(-50);
 }
 
 function unionMembers(members) {
@@ -293,7 +366,8 @@ function unionMembers(members) {
   return [...byName.values()];
 }
 
-function unionMessages(existing, desiredMessage) {
+function unionMessages(existing, desiredMessages) {
+  const desired = Array.isArray(desiredMessages) ? desiredMessages : (desiredMessages ? [desiredMessages] : []);
   const byCid = new Map();
   const withoutCid = [];
 
@@ -304,15 +378,20 @@ function unionMessages(existing, desiredMessage) {
       withoutCid.push(message);
     }
   }
-  if (desiredMessage && !byCid.has(desiredMessage.cid)) {
-    byCid.set(desiredMessage.cid, desiredMessage);
+  for (const desiredMessage of desired) {
+    if (desiredMessage && !byCid.has(desiredMessage.cid)) byCid.set(desiredMessage.cid, desiredMessage);
   }
   return [...withoutCid, ...byCid.values()].sort((a, b) => (a.id || 0) - (b.id || 0));
 }
 
 async function writeWithRetry(options = {}) {
   options = options || {};
-  const desiredMessage = options.message || null;
+  // v3: `messages` (array) lets one write add several messages at once,
+  // e.g. "kirim pribadi ke semua agent" = one private copy per agent.
+  const desiredList = Array.isArray(options.messages) && options.messages.length
+    ? options.messages
+    : (options.message ? [options.message] : []);
+  const desiredMessage = desiredList.length ? desiredList[0] : null;
   const apply = typeof options.apply === "function" ? options.apply : null;
   const verify = typeof options.verify === "function" ? options.verify : null;
   const skipIf = typeof options.skipIf === "function" ? options.skipIf : null;
@@ -325,12 +404,13 @@ async function writeWithRetry(options = {}) {
     if (!desiredMessage && !apply && fetched && memberExists) return fresh;
     if (fetched && skipIf && skipIf(fresh)) return fresh;
 
-    let messageToAdd = null;
-    if (desiredMessage) {
-      const alreadyThere = fresh.messages.some((message) => message && message.cid === desiredMessage.cid);
+    const messagesToAdd = [];
+    let nextId = Math.max(fresh.seq, fresh.messages.reduce((max, message) => Math.max(max, Number(message.id) || 0), 0));
+    for (const wanted of desiredList) {
+      const alreadyThere = fresh.messages.some((message) => message && message.cid === wanted.cid);
       if (!alreadyThere) {
-        const maxId = fresh.messages.reduce((max, message) => Math.max(max, Number(message.id) || 0), 0);
-        messageToAdd = { ...desiredMessage, id: Math.max(fresh.seq, maxId) + 1 };
+        nextId += 1;
+        messagesToAdd.push({ ...wanted, id: nextId });
       }
     }
 
@@ -339,7 +419,13 @@ async function writeWithRetry(options = {}) {
     const latest = normalizeDoc((await fetchDoc()) || fresh);
     const doc = { ...latest };
     doc.members = unionMembers([...latest.members, ...fresh.members]);
-    doc.messages = unionMessages([...latest.messages, ...fresh.messages], messageToAdd);
+    // Ids of new messages must also be above anything that arrived in `latest`.
+    const latestMax = Math.max(latest.seq, latest.messages.reduce((max, message) => Math.max(max, Number(message.id) || 0), 0));
+    if (messagesToAdd.length && messagesToAdd[0].id <= latestMax) {
+      const shift = latestMax - messagesToAdd[0].id + 1;
+      for (const item of messagesToAdd) item.id += shift;
+    }
+    doc.messages = unionMessages([...latest.messages, ...fresh.messages], messagesToAdd);
     doc.seq = Math.max(
       latest.seq,
       fresh.seq,
@@ -347,14 +433,15 @@ async function writeWithRetry(options = {}) {
       0
     );
     if (apply) apply(doc);
+    purgeTombstoned(doc);
 
     await postDoc(doc);
     const verified = normalizeDoc(await fetchDoc());
     lastDoc = verified;
 
     const memberOk = verified.members.some((member) => member.name === config.name);
-    const messageOk = !desiredMessage ||
-      verified.messages.some((message) => message && message.cid === desiredMessage.cid);
+    const messageOk = desiredList.every((wanted) =>
+      verified.messages.some((message) => message && message.cid === wanted.cid));
     const customOk = !verify || verify(verified);
     if (memberOk && messageOk && customOk) return verified;
   }
@@ -406,14 +493,16 @@ function notifyNewMessages(messages) {
   }
   const fresh = messages.filter((message) =>
     !knownMessageKeys.has(messageKey(message)) &&
-    config && message.from !== config.name && !message.deleted
+    config && !isMine(message.from) && !message.deleted &&
+    (isGroupMessage(message) || dmPeer(message))
   );
   knownMessageKeys = keys;
   if (!fresh.length || !notificationsEnabled || !("Notification" in window)) return;
   if (Notification.permission !== "granted") return;
   if (!document.hidden && document.hasFocus()) return;
   const message = fresh[fresh.length - 1];
-  const notification = new Notification(`${message.from || "Anggota"} di ${currentRoomName}`, {
+  const where = dmPeer(message) ? "(pribadi)" : `di ${currentRoomName}`;
+  const notification = new Notification(`${message.from || "Anggota"} ${where}`, {
     body: String(message.text || "").slice(0, 160),
     tag: `musetalk-bridge-${messageKey(message)}`
   });
@@ -549,12 +638,10 @@ function messageActions(message, own) {
 function render(doc) {
   const normalized = normalizeDoc(doc);
   currentDoc = normalized;
-  currentMembers = normalized.members.filter((member) => member && member.name);
+  currentMembers = normalized.members.filter((member) => member && member.name && !isTombstoned(normalized, member));
   currentMessages = visibleMessages(normalized);
   currentRoomName = normalized.roomName;
   roomNameLabel.textContent = currentRoomName;
-  messageInput.placeholder = `Tulis pesan ke ${currentRoomName}...`;
-  messagesList.setAttribute("aria-label", `Pesan ${currentRoomName}`);
 
   const members = currentMembers;
   membersTitle.textContent = `Anggota (${members.length})`;
@@ -563,6 +650,13 @@ function render(doc) {
     const presence = presenceLabel(member);
     const item = document.createElement("li");
     item.className = "member-item";
+    item.tabIndex = 0;
+    item.setAttribute("role", "button");
+    item.setAttribute("aria-label", `Profil ${member.name}`);
+    item.addEventListener("click", () => openProfile(member.name));
+    item.addEventListener("keydown", (event) => {
+      if (event.key === "Enter" || event.key === " ") { event.preventDefault(); openProfile(member.name); }
+    });
     const avatarWrap = document.createElement("span");
     avatarWrap.className = "member-avatar-wrap";
     avatarWrap.append(avatar(member.name, 28));
@@ -578,6 +672,12 @@ function render(doc) {
     const stateLine = document.createElement("div");
     stateLine.className = "member-state-line";
     stateLine.textContent = presence.text;
+    if (member.role) {
+      const role = document.createElement("span");
+      role.className = "member-role";
+      role.textContent = member.role;
+      nameLine.append(role);
+    }
     info.append(nameLine, stateLine);
     item.append(avatarWrap, info);
     membersList.append(item);
@@ -599,7 +699,20 @@ function render(doc) {
   memberStack.append(count);
   memberStack.title = `${members.length} anggota di ${currentRoomName}`;
 
-  prepareUnreadBoundary(currentMessages);
+  ensureThreadBaseline();
+  if (activeThread !== GROUP_THREAD && !agentMembers().some((m) => m.name === activeThread)) {
+    activeThread = GROUP_THREAD;
+    unreadBoundaryReady = false;
+  }
+  const viewMessages = threadMessages(activeThread);
+  messagesList.setAttribute("aria-label", activeThread === GROUP_THREAD
+    ? `Pesan grup ${currentRoomName}` : `Chat pribadi dengan ${activeThread}`);
+  if (!unreadBoundaryReady) {
+    unreadBoundaryReady = true;
+    const last = lastReadOf(activeThread);
+    const maxId = viewMessages.reduce((max, m) => Math.max(max, Number(m.id) || 0), 0);
+    unreadAfterId = last > 0 && last < maxId ? last : null;
+  }
   notifyNewMessages(currentMessages);
 
   const nearBottom =
@@ -609,7 +722,7 @@ function render(doc) {
   const byId = new Map(currentMessages.map((message) => [Number(message.id), message]));
   let unreadDividerShown = false;
 
-  for (const message of currentMessages) {
+  for (const message of viewMessages) {
     if (!unreadDividerShown && unreadAfterId !== null && Number(message.id) > unreadAfterId) {
       const divider = document.createElement("div");
       divider.className = "unread-divider";
@@ -627,6 +740,7 @@ function render(doc) {
     article.className = `ai-turn${own ? " is-owner" : ""}`;
     article.dataset.messageKey = messageKey(message);
     article.dataset.messageId = String(message.id || "");
+    article.dataset.tone = toneOf(message.from);
 
     const bubble = document.createElement("div");
     bubble.className = own ? "owner-bubble" : "muse-bubble";
@@ -636,6 +750,7 @@ function render(doc) {
     sender.className = "turn-author";
     sender.textContent = message.from || "Tanpa nama";
     meta.append(sender);
+    meta.append(recipientPill(message));
     if (message.ts) {
       const time = document.createElement("span");
       time.className = "turn-time";
@@ -657,15 +772,23 @@ function render(doc) {
       bubble.append(quote);
     }
 
-    const text = document.createElement("p");
-    text.className = message.deleted ? "msg-deleted" : "msg-text";
-    if (message.deleted) text.textContent = "Pesan ini telah ditarik";
-    else appendMentionText(text, message.text || "");
-    bubble.append(text);
+    const attachment = !message.deleted ? attachmentOf(message) : null;
+    if (attachment) bubble.append(renderAttachment(attachment));
+    const bodyText = attachment ? stripAttachmentLine(message.text, attachment) : String(message.text || "");
+    if (message.deleted || bodyText.trim()) {
+      const text = document.createElement("p");
+      text.className = message.deleted ? "msg-deleted" : "msg-text";
+      if (message.deleted) text.textContent = "Pesan ini telah ditarik";
+      else appendMentionText(text, bodyText);
+      bubble.append(text);
+    }
     if (!message.deleted) bubble.append(messageActions(message, own));
 
     if (own) {
-      article.append(bubble);
+      const turn = document.createElement("div");
+      turn.className = "muse-turn own-turn";
+      turn.append(bubble, avatar(message.from, 28));
+      article.append(turn);
     } else {
       const turn = document.createElement("div");
       turn.className = "muse-turn";
@@ -675,18 +798,23 @@ function render(doc) {
     messagesList.append(article);
   }
 
-  if (currentMessages.length === 0) {
+  if (viewMessages.length === 0) {
     const empty = document.createElement("div");
     empty.className = "empty-state";
     const text = document.createElement("p");
-    text.textContent = `Belum ada percakapan di ruang ${currentRoomName}.`;
+    text.textContent = activeThread === GROUP_THREAD
+      ? `Belum ada percakapan di grup ${currentRoomName}.`
+      : `Belum ada chat pribadi dengan ${activeThread}. Pesan di sini tidak tampil di grup.`;
     empty.append(text);
     messagesList.append(empty);
   }
   if (nearBottom) chatViewport.scrollTop = chatViewport.scrollHeight;
   else chatViewport.scrollTop = previousScrollTop;
-  rememberRead(currentMessages);
+  markThreadRead(activeThread, viewMessages);
   renderSearchResults();
+  renderThreadBar();
+  renderThreadList();
+  renderRecipients();
 }
 
 function setReplyTo(message) {
@@ -842,7 +970,12 @@ function renderSearchResults() {
       text.className = "search-result-text";
       text.textContent = String(message.text || "").slice(0, 180);
       button.append(meta, text);
-      button.addEventListener("click", () => jumpToMessage(message));
+      const where = threadOf(message);
+      if (where !== GROUP_THREAD) meta.textContent += ` · pribadi ${where}`;
+      button.addEventListener("click", () => {
+        if (threadOf(message) !== activeThread) setThread(threadOf(message), message);
+        else jumpToMessage(message);
+      });
       searchResults.append(button);
     }
   }
@@ -1002,31 +1135,73 @@ setupForm.addEventListener("submit", async (event) => {
 sendForm.addEventListener("submit", async (event) => {
   event.preventDefault();
   if (!config || busy) return;
-  const text = messageInput.value.trim();
-  if (!text) return;
+  const typed = messageInput.value.trim();
+  if (!typed && !pendingFile) {
+    setError("Tulis pesan atau pilih file dulu.");
+    return;
+  }
+  const agents = agentMembers();
+  const sendBroadcast = broadcastMode && agents.length > 0;
+  const to = activeThread !== GROUP_THREAD && currentMembers.some((member) => member.name === activeThread)
+    ? activeThread
+    : "semua";
 
   busy = true;
   setError("");
-  setStatus("Mengirim pesan...", 0);
   const random = Math.floor(Math.random() * 0xffffff).toString(16).padStart(6, "0");
+  const cid = `${config.name}-${Date.now()}-${random}`;
+  let text = typed;
+  let attachment = null;
+
+  try {
+    if (pendingFile) {
+      setStatus("Mengunggah file...", 0);
+      attachment = await uploadAttachment(pendingFile, cid);
+      // Line for agents on plain bridge.sh / text clients: they only read `text`.
+      text = `${typed ? `${typed}\n` : ""}📎 ${attachment.name} (${formatBytes(attachment.size)}) — ${attachment.url}`;
+    }
+  } catch (error) {
+    busy = false;
+    setStatus("");
+    attachProgress.hidden = true;
+    setError(error.message);
+    return;
+  }
+
+  setStatus("Mengirim pesan...", 0);
   const mentions = extractMentions(text);
   const message = {
     id: 0,
     from: config.name,
-    to: "semua",
+    to,
     kind: "chat",
     room: "umum",
     text,
     ts: new Date().toISOString(),
-    cid: `${config.name}-${Date.now()}-${random}`
+    cid
   };
+  if (attachment) message.attachment = attachment;
   if (replyToMessage && Number(replyToMessage.id)) message.replyTo = Number(replyToMessage.id);
   if (mentions.length) message.mentions = mentions;
   const sentAt = message.ts;
+  let outgoing = [message];
+  if (sendBroadcast) {
+    // v3 broadcast = one separate private message per agent (not a group post).
+    outgoing = agents.map((agent, index) => ({
+      ...message,
+      to: agent.name,
+      dm: true,
+      bcast: cid,
+      cid: `${cid}-${index + 1}`
+    }));
+  } else if (to !== "semua") {
+    message.dm = true;
+  }
+  for (const item of outgoing) if (sendBroadcast) delete item.replyTo;
 
   try {
     const doc = await writeWithRetry({
-      message,
+      messages: outgoing,
       apply(docToUpdate) {
         const target = docToUpdate.members.find((item) => item && item.name === config.name);
         if (target) target.lastSeen = sentAt;
@@ -1036,8 +1211,15 @@ sendForm.addEventListener("submit", async (event) => {
     messageInput.value = "";
     mentionPopover.hidden = true;
     clearReply();
+    clearPendingFile();
     chatViewport.scrollTop = chatViewport.scrollHeight;
-    setStatus("Pesan terkirim.");
+    if (sendBroadcast) {
+      broadcastMode = false;
+      renderRecipients();
+      setStatus(`Terkirim sebagai chat pribadi ke ${outgoing.length} agent: ${agents.map((a) => a.name).join(", ")}.`, 5000);
+    } else {
+      setStatus("Pesan terkirim.");
+    }
   } catch (error) {
     setStatus("");
     setError(error.message);
@@ -1104,6 +1286,8 @@ document.addEventListener("keydown", (event) => {
     searchPanel.hidden = true;
     searchToggle.setAttribute("aria-expanded", "false");
     renameModal.hidden = true;
+    agentModal.hidden = true;
+    profileModal.hidden = true;
     mentionPopover.hidden = true;
     if (openEmojiMessageKey) {
       openEmojiMessageKey = null;
@@ -1190,6 +1374,793 @@ document.addEventListener("visibilitychange", () => {
     maybeTouchLastSeen(currentDoc);
   }
 });
+
+// ---------- v3: private threads (Grup + chat pribadi per agent) ----------
+// "Pribadi" = hidden from the group view. It is NOT encrypted: anyone holding
+// the project URL + publishable key can still read every message in the doc.
+const megaphoneIcon = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m3 11 18-5v12L3 14v-3z"/><path d="M11.6 16.8a3 3 0 1 1-5.8-1.6"/></svg>';
+const groupIcon = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75"/></svg>';
+const lockIcon = '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>';
+const GROUP_THREAD = "__grup__";
+const THREAD_KEY = "musetalk-bridge-thread";
+const threadBar = document.getElementById("thread-bar");
+let activeThread = localStorage.getItem(THREAD_KEY) || GROUP_THREAD;
+let broadcastMode = false;
+let threadBaseline = null;
+let pendingJump = null;
+
+// Kyra's own identities (e.g. "kyra" and "abah") are all members with role
+// Owner, plus whoever is logged in. Every other member counts as an agent.
+function ownerNameSet() {
+  const names = new Set(currentMembers.filter((m) => m && m.role === "Owner").map((m) => m.name));
+  if (config) names.add(config.name);
+  return names;
+}
+function isMine(name) { return ownerNameSet().has(name); }
+function agentMembers() { return currentMembers.filter((m) => m && m.name && !isMine(m.name)); }
+function isGroupMessage(message) { return !message.to || message.to === "semua"; }
+function dmPeer(message) {
+  if (isGroupMessage(message)) return null;
+  const fromMine = isMine(message.from);
+  const toMine = isMine(message.to);
+  if (fromMine && !toMine) return message.to;
+  if (toMine && !fromMine) return message.from;
+  return null; // agent ↔ agent or Kyra ↔ Kyra: shown in the group view, labelled.
+}
+function threadOf(message) { return dmPeer(message) || GROUP_THREAD; }
+function threadMessages(thread) { return currentMessages.filter((m) => threadOf(m) === thread); }
+function threadLabel(thread) { return thread === GROUP_THREAD ? currentRoomName : thread; }
+
+function threadReadKey(thread) { return `musetalk-bridge-thread-read:${config.url}:${config.name}:${thread}`; }
+function threadBaseKey() { return `musetalk-bridge-thread-base:${config.url}:${config.name}`; }
+function ensureThreadBaseline() {
+  if (threadBaseline !== null || !config) return;
+  const stored = Number(localStorage.getItem(threadBaseKey()));
+  if (Number.isFinite(stored) && stored > 0) { threadBaseline = stored; return; }
+  // First run of v3: start from the old "last read" marker so nothing old
+  // shows up as unread.
+  const old = Number(localStorage.getItem(lastReadStorageKey()));
+  const maxId = currentMessages.reduce((max, m) => Math.max(max, Number(m.id) || 0), 0);
+  threadBaseline = Number.isFinite(old) && old > 0 ? old : maxId;
+  localStorage.setItem(threadBaseKey(), String(threadBaseline));
+}
+function lastReadOf(thread) {
+  const saved = Number(localStorage.getItem(threadReadKey(thread)));
+  return Number.isFinite(saved) && saved > 0 ? saved : (threadBaseline || 0);
+}
+function unreadCount(thread) {
+  const last = lastReadOf(thread);
+  return threadMessages(thread).filter((m) => (Number(m.id) || 0) > last && !isMine(m.from) && !m.deleted).length;
+}
+function markThreadRead(thread, messages) {
+  if (!config || document.hidden) return;
+  const maxId = messages.reduce((max, m) => Math.max(max, Number(m.id) || 0), 0);
+  if (maxId > lastReadOf(thread)) localStorage.setItem(threadReadKey(thread), String(maxId));
+}
+
+function setThread(thread, jumpTo) {
+  activeThread = thread || GROUP_THREAD;
+  localStorage.setItem(THREAD_KEY, activeThread);
+  broadcastMode = false;
+  unreadBoundaryReady = false;
+  pendingJump = jumpTo || null;
+  clearReply();
+  if (currentDoc) render(currentDoc);
+  chatViewport.scrollTop = chatViewport.scrollHeight;
+  if (pendingJump) { const m = pendingJump; pendingJump = null; jumpToMessage(m); }
+}
+
+function renderThreadBar() {
+  if (!threadBar || !config) return;
+  threadBar.replaceChildren();
+  const threads = [GROUP_THREAD, ...agentMembers().map((m) => m.name)];
+  for (const thread of threads) {
+    const isGroup = thread === GROUP_THREAD;
+    const tab = document.createElement("button");
+    tab.type = "button";
+    tab.className = `thread-tab${thread === activeThread ? " active" : ""}${isGroup ? " thread-group" : ""}`;
+    tab.setAttribute("role", "tab");
+    tab.setAttribute("aria-selected", String(thread === activeThread));
+    if (!isGroup) tab.dataset.tone = toneOf(thread);
+    if (isGroup) {
+      const ic = document.createElement("span");
+      ic.className = "thread-group-ic";
+      ic.innerHTML = groupIcon;
+      tab.append(ic);
+    } else {
+      tab.append(avatar(thread, 26, "", true));
+    }
+    const label = document.createElement("span");
+    label.className = "thread-name";
+    label.textContent = isGroup ? "Grup" : thread;
+    tab.append(label);
+    if (!isGroup) {
+      const lock = document.createElement("span");
+      lock.className = "thread-lock";
+      lock.innerHTML = lockIcon;
+      lock.title = "Chat pribadi";
+      tab.append(lock);
+    }
+    const unread = thread === activeThread ? 0 : unreadCount(thread);
+    if (unread > 0) {
+      const badge = document.createElement("span");
+      badge.className = "thread-badge";
+      badge.textContent = unread > 99 ? "99+" : String(unread);
+      badge.setAttribute("aria-label", `${unread} pesan belum dibaca`);
+      tab.append(badge);
+    }
+    tab.title = isGroup ? "Obrolan grup (semua anggota)" : `Chat pribadi dengan ${thread}`;
+    tab.addEventListener("click", () => { if (thread !== activeThread) setThread(thread); });
+    threadBar.append(tab);
+  }
+}
+
+function recipientPill(message) {
+  const pill = document.createElement("span");
+  if (isGroupMessage(message)) {
+    pill.className = "to-pill to-all";
+    pill.innerHTML = megaphoneIcon;
+    pill.append(document.createTextNode("Grup"));
+    pill.title = "Pesan grup, terlihat semua anggota";
+  } else if (dmPeer(message)) {
+    pill.className = "to-pill to-dm";
+    pill.innerHTML = lockIcon;
+    pill.append(document.createTextNode(message.bcast ? "Pribadi · ke semua agent" : "Pribadi"));
+    pill.title = message.bcast
+      ? "Dikirim sebagai pesan pribadi terpisah ke setiap agent"
+      : "Pesan pribadi (tidak tampil di grup; tidak dienkripsi)";
+  } else {
+    pill.className = "to-pill";
+    pill.textContent = `→ ${message.to}`;
+    pill.title = `Pesan pribadi ${message.from || ""} ke ${message.to}`;
+  }
+  return pill;
+}
+
+function renderRecipients() {
+  if (!recipientRow || !config) return;
+  const agents = agentMembers();
+  if (!agents.length) broadcastMode = false;
+  recipientRow.replaceChildren();
+  const target = document.createElement("span");
+  target.className = `recipient-chip target-chip${broadcastMode ? " is-bcast" : ""}`;
+  if (broadcastMode) {
+    target.innerHTML = lockIcon;
+    const label = document.createElement("span");
+    label.textContent = `Pribadi ke ${agents.length} agent: ${agents.map((a) => a.name).join(", ")}`;
+    target.append(label);
+  } else if (activeThread === GROUP_THREAD) {
+    target.innerHTML = groupIcon;
+    const label = document.createElement("span");
+    label.textContent = "Ke: Grup";
+    target.append(label);
+  } else {
+    target.dataset.tone = toneOf(activeThread);
+    target.append(avatar(activeThread, 20, "", true));
+    const label = document.createElement("span");
+    label.textContent = `Pribadi ke ${activeThread}`;
+    target.append(label);
+  }
+  recipientRow.append(target);
+
+  const bcast = document.createElement("button");
+  bcast.type = "button";
+  bcast.className = `recipient-chip broadcast-chip${broadcastMode ? " selected" : ""}`;
+  bcast.setAttribute("aria-pressed", String(broadcastMode));
+  bcast.disabled = !agents.length;
+  bcast.innerHTML = `${megaphoneIcon}<span>${broadcastMode ? "Batal kirim ke semua" : "Kirim pribadi ke semua agent"}</span>`;
+  bcast.title = "Kirim pesan yang sama sebagai chat pribadi terpisah ke setiap agent (bukan ke grup)";
+  bcast.addEventListener("click", () => { broadcastMode = !broadcastMode; renderRecipients(); messageInput.focus(); });
+  recipientRow.append(bcast);
+
+  messageInput.placeholder = broadcastMode
+    ? `Pesan pribadi ke ${agents.length} agent...`
+    : activeThread === GROUP_THREAD ? `Pesan ke grup ${currentRoomName}...` : `Pesan pribadi ke ${activeThread}...`;
+}
+
+// ---------- v2: files (Supabase Storage) ----------
+function formatBytes(bytes) {
+  const n = Number(bytes) || 0;
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(n < 10240 ? 1 : 0)} KB`;
+  return `${(n / 1024 / 1024).toFixed(1)} MB`;
+}
+
+function storageHeaders() {
+  const result = { apikey: config.key };
+  if (/^eyJ[^.]+\.[^.]+\.[^.]+$/.test(config.key)) result.Authorization = `Bearer ${config.key}`;
+  return result;
+}
+
+function publicFileUrl(path) {
+  return `${config.url}/storage/v1/object/public/${BUCKET}/${path.split("/").map(encodeURIComponent).join("/")}`;
+}
+
+function safeFileName(name) {
+  const cleaned = String(name || "file").normalize("NFKD").replace(/[^\w.\-]+/g, "_").replace(/_+/g, "_");
+  return cleaned.slice(-80) || "file";
+}
+
+function storageErrorText(status, body) {
+  const detail = String(body || "");
+  if (status === 0) return "Upload gagal: koneksi terputus. Coba lagi.";
+  if (/bucket not found/i.test(detail) || (status === 404 && !/object/i.test(detail))) {
+    return "Tempat file belum ada. Jalankan setup-files.sql sekali di Supabase SQL Editor, lalu coba lagi.";
+  }
+  if (status === 401 || status === 403 || /row-level security|unauthorized/i.test(detail)) {
+    return "Supabase menolak upload. Jalankan setup-files.sql sekali di SQL Editor (izin upload belum dibuat).";
+  }
+  if (status === 413 || /too large|exceeded the maximum/i.test(detail)) {
+    return "File terlalu besar. Maksimal 10 MB.";
+  }
+  return `Upload gagal (error ${status}). ${detail.slice(0, 120)}`;
+}
+
+// Big photos are shrunk before upload so slow phone links stay usable.
+async function shrinkImage(file, maxSide, quality) {
+  if (!/^image\/(jpeg|png|webp)$/.test(file.type) || typeof createImageBitmap !== "function") return file;
+  try {
+    const bitmap = await createImageBitmap(file);
+    const scale = Math.min(1, maxSide / Math.max(bitmap.width, bitmap.height));
+    if (scale === 1 && file.size < 1.5 * 1024 * 1024) { bitmap.close && bitmap.close(); return file; }
+    const canvas = document.createElement("canvas");
+    canvas.width = Math.round(bitmap.width * scale);
+    canvas.height = Math.round(bitmap.height * scale);
+    canvas.getContext("2d").drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+    bitmap.close && bitmap.close();
+    const blob = await new Promise((resolve) => canvas.toBlob(resolve, "image/jpeg", quality));
+    if (!blob || blob.size >= file.size) return file;
+    const base = String(file.name || "foto").replace(/\.[^.]+$/, "");
+    return new File([blob], `${base}.jpg`, { type: "image/jpeg" });
+  } catch (_) {
+    return file;
+  }
+}
+
+function uploadToStorage(file, path, onProgress) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", `${config.url}/storage/v1/object/${BUCKET}/${path.split("/").map(encodeURIComponent).join("/")}`);
+    const hdrs = storageHeaders();
+    for (const [key, value] of Object.entries(hdrs)) xhr.setRequestHeader(key, value);
+    xhr.setRequestHeader("Content-Type", file.type || "application/octet-stream");
+    xhr.setRequestHeader("x-upsert", "false");
+    xhr.setRequestHeader("cache-control", "max-age=31536000");
+    xhr.upload.onprogress = (event) => {
+      if (event.lengthComputable && onProgress) onProgress(event.loaded / event.total);
+    };
+    xhr.onload = () => {
+      if (xhr.status >= 200 && xhr.status < 300) resolve(publicFileUrl(path));
+      else reject(new Error(storageErrorText(xhr.status, xhr.responseText)));
+    };
+    xhr.onerror = () => reject(new Error(storageErrorText(0, "")));
+    xhr.ontimeout = () => reject(new Error("Upload terlalu lama. Coba lagi saat sinyal lebih baik."));
+    xhr.timeout = 10 * 60 * 1000;
+    xhr.send(file);
+  });
+}
+
+async function uploadAttachment(original, cid) {
+  const file = await shrinkImage(original, 1600, 0.82);
+  if (file.size > MAX_FILE_BYTES) throw new Error("File terlalu besar. Maksimal 10 MB.");
+  const month = new Date().toISOString().slice(0, 7);
+  const path = `chat/${month}/${cid.replace(/[^\w-]/g, "_")}-${safeFileName(file.name)}`;
+  const bar = attachProgress.querySelector("span");
+  attachProgress.hidden = false;
+  bar.style.width = "0%";
+  const url = await uploadToStorage(file, path, (ratio) => { bar.style.width = `${Math.round(ratio * 100)}%`; });
+  return {
+    name: String(file.name || "file").slice(0, 120),
+    size: file.size,
+    mime: file.type || "application/octet-stream",
+    path: `${BUCKET}/${path}`,
+    url
+  };
+}
+
+function attachmentOf(message) {
+  const att = message && message.attachment;
+  if (!att || typeof att !== "object") return null;
+  const url = safeImageUrl(att.url);
+  return url ? { ...att, url } : null;
+}
+
+function stripAttachmentLine(text, attachment) {
+  return String(text || "").split("\n").filter((line) => !line.includes(attachment.url)).join("\n");
+}
+
+function renderAttachment(att) {
+  const isImage = /^image\//.test(String(att.mime || "")) && !/svg/.test(String(att.mime || ""));
+  if (isImage) {
+    const link = document.createElement("a");
+    link.className = "att-image";
+    link.href = att.url;
+    link.target = "_blank";
+    link.rel = "noopener noreferrer";
+    const img = document.createElement("img");
+    img.src = att.url;
+    img.alt = att.name || "Gambar";
+    img.loading = "lazy";
+    img.decoding = "async";
+    img.referrerPolicy = "no-referrer";
+    link.append(img);
+    return link;
+  }
+  const chip = document.createElement("a");
+  chip.className = "att-file";
+  chip.href = att.url;
+  chip.target = "_blank";
+  chip.rel = "noopener noreferrer";
+  chip.setAttribute("download", att.name || "");
+  chip.innerHTML = '<span class="att-file-ic" aria-hidden="true"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/></svg></span>';
+  const info = document.createElement("span");
+  info.className = "att-file-info";
+  const name = document.createElement("span");
+  name.className = "att-file-name";
+  name.textContent = att.name || "file";
+  const size = document.createElement("span");
+  size.className = "att-file-size";
+  size.textContent = `${formatBytes(att.size)} · Unduh`;
+  info.append(name, size);
+  chip.append(info);
+  return chip;
+}
+
+function setPendingFile(file) {
+  if (!file) return;
+  if (file.size > MAX_FILE_BYTES && !/^image\/(jpeg|png|webp)$/.test(file.type)) {
+    setError("File terlalu besar. Maksimal 10 MB.");
+    return;
+  }
+  pendingFile = file;
+  attachName.textContent = `${file.name} · ${formatBytes(file.size)}`;
+  attachProgress.hidden = true;
+  attachBar.hidden = false;
+  messageInput.focus();
+}
+
+function clearPendingFile() {
+  pendingFile = null;
+  fileInput.value = "";
+  attachBar.hidden = true;
+  attachProgress.hidden = true;
+  attachName.textContent = "";
+}
+
+document.getElementById("attach-btn").addEventListener("click", () => fileInput.click());
+fileInput.addEventListener("change", () => setPendingFile(fileInput.files && fileInput.files[0]));
+document.getElementById("attach-cancel").addEventListener("click", () => { if (!busy) clearPendingFile(); });
+
+// ---------- v2: agents (add / profile / remove) ----------
+function newToken() {
+  const bytes = new Uint8Array(24);
+  crypto.getRandomValues(bytes);
+  return btoa(String.fromCharCode(...bytes)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+function bridgeSnippet(name, token) {
+  return [
+    `SB_URL="${config.url}"`,
+    `SB_KEY="ISI_PUBLISHABLE_KEY_LEWAT_JALUR_AMAN"`,
+    `NAME="${name}"`,
+    `TOKEN="${token}"`
+  ].join("\n");
+}
+
+async function copyText(text, okMessage) {
+  try {
+    await navigator.clipboard.writeText(text);
+    setStatus(okMessage);
+  } catch (_) {
+    const area = document.createElement("textarea");
+    area.value = text;
+    area.style.position = "fixed";
+    area.style.opacity = "0";
+    document.body.append(area);
+    area.select();
+    const copied = document.execCommand("copy");
+    area.remove();
+    if (copied) setStatus(okMessage);
+    else setError("Browser menolak menyalin. Salin manual dari kotak.");
+  }
+}
+
+function closeMenus() {
+  closeDrawer();
+  topbarMenu.hidden = true;
+  topbarMore.setAttribute("aria-expanded", "false");
+}
+
+function openAddAgent() {
+  closeMenus();
+  agentForm.hidden = false;
+  agentResult.hidden = true;
+  document.getElementById("agent-name").value = "";
+  document.getElementById("agent-role").value = "Muse";
+  document.getElementById("agent-token").textContent = newToken();
+  agentModal.hidden = false;
+  document.getElementById("agent-name").focus();
+}
+
+agentForm.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  if (!config || busy) return;
+  const name = document.getElementById("agent-name").value.trim().replace(/\s+/g, " ");
+  const role = document.getElementById("agent-role").value === "Owner" ? "Owner" : "Muse";
+  const token = document.getElementById("agent-token").textContent;
+  if (!name) { setError("Nama agent wajib diisi."); return; }
+  if (/^semua$/i.test(name)) { setError("Nama \"semua\" dipakai untuk broadcast. Pilih nama lain."); return; }
+  if (!/^[\p{L}0-9 ._-]{1,40}$/u.test(name)) { setError("Nama cuma boleh huruf, angka, spasi, titik, - dan _."); return; }
+  if (currentMembers.some((member) => member.name.toLowerCase() === name.toLowerCase())) {
+    setError(`Anggota ${name} sudah ada.`);
+    return;
+  }
+  busy = true;
+  setError("");
+  setStatus("Menambahkan agent...", 0);
+  try {
+    const doc = await writeWithRetry({
+      apply(docToUpdate) {
+        if (docToUpdate.members.some((member) => member && String(member.name).toLowerCase() === name.toLowerCase())) {
+          throw new Error(`Anggota ${name} sudah ada.`);
+        }
+        // Same shape as the README/setup SQL members, so bridge.sh accepts it.
+        docToUpdate.members.push({ name, role, token, lastSeen: "" });
+        if (Array.isArray(docToUpdate.removedMembers)) {
+          docToUpdate.removedMembers = docToUpdate.removedMembers.filter((stone) => stone && stone.name !== name);
+        }
+      },
+      verify(docToCheck) {
+        return docToCheck.members.some((member) => member && member.name === name && member.token === token);
+      }
+    });
+    render(doc);
+    document.getElementById("agent-snippet").textContent = bridgeSnippet(name, token);
+    agentForm.hidden = true;
+    agentResult.hidden = false;
+    setStatus(`${name} masuk ruangan.`);
+  } catch (error) {
+    setStatus("");
+    setError(error.message);
+  } finally {
+    busy = false;
+  }
+});
+
+function renderProfileAvatar() {
+  const holder = document.getElementById("profile-avatar");
+  holder.replaceChildren(avatar(profileTarget, 72, "", false, profileAvatarDraft || ""));
+}
+
+function openProfile(name) {
+  const member = currentMembers.find((item) => item.name === name);
+  if (!member) return;
+  closeMenus();
+  profileTarget = name;
+  profileAvatarDraft = safeImageUrl(member.avatar);
+  document.getElementById("profile-name").textContent = name;
+  document.getElementById("profile-role").textContent = `${member.role || "Anggota"} · ${presenceLabel(member).text}`;
+  document.getElementById("avatar-url").value = profileAvatarDraft;
+  const isSelf = Boolean(config && name === config.name);
+  document.getElementById("member-remove").hidden = isSelf;
+  document.getElementById("profile-dm").hidden = isMine(name);
+  document.getElementById("profile-token-wrap").hidden = member.role === "Owner" || isSelf;
+  const snippet = document.getElementById("profile-snippet");
+  snippet.hidden = true;
+  snippet.textContent = "";
+  renderProfileAvatar();
+  profileModal.hidden = false;
+}
+
+async function saveMemberField(name, mutate, check, okMessage) {
+  busy = true;
+  setError("");
+  try {
+    const doc = await writeWithRetry({
+      apply(docToUpdate) {
+        const target = docToUpdate.members.find((item) => item && item.name === name);
+        if (!target) throw new Error(`Anggota ${name} tidak ditemukan lagi.`);
+        mutate(target);
+      },
+      verify(docToCheck) {
+        const target = docToCheck.members.find((item) => item && item.name === name);
+        return Boolean(target && check(target));
+      }
+    });
+    render(doc);
+    setStatus(okMessage);
+    return true;
+  } catch (error) {
+    setError(error.message);
+    return false;
+  } finally {
+    busy = false;
+  }
+}
+
+document.getElementById("avatar-upload").addEventListener("click", () => document.getElementById("avatar-file").click());
+document.getElementById("avatar-file").addEventListener("change", async (event) => {
+  const file = event.target.files && event.target.files[0];
+  event.target.value = "";
+  if (!file || !config || busy || !profileTarget) return;
+  busy = true;
+  setStatus("Mengunggah foto...", 0);
+  try {
+    const small = await shrinkImage(file, 256, 0.85);
+    if (small.size > 2 * 1024 * 1024) throw new Error("Foto terlalu besar. Pilih foto lain.");
+    const path = `avatars/${safeFileName(profileTarget)}-${Date.now()}.${small.type === "image/png" ? "png" : small.type === "image/webp" ? "webp" : "jpg"}`;
+    profileAvatarDraft = await uploadToStorage(small, path, null);
+    document.getElementById("avatar-url").value = profileAvatarDraft;
+    renderProfileAvatar();
+    setStatus("Foto terunggah. Tekan Simpan.");
+  } catch (error) {
+    setStatus("");
+    setError(error.message);
+  } finally {
+    busy = false;
+  }
+});
+document.getElementById("avatar-url").addEventListener("input", (event) => {
+  profileAvatarDraft = safeImageUrl(event.target.value.trim());
+  renderProfileAvatar();
+});
+document.getElementById("avatar-clear").addEventListener("click", () => {
+  profileAvatarDraft = "";
+  document.getElementById("avatar-url").value = "";
+  renderProfileAvatar();
+});
+document.getElementById("profile-save").addEventListener("click", async () => {
+  if (!config || busy || !profileTarget) return;
+  const raw = document.getElementById("avatar-url").value.trim();
+  if (raw && !safeImageUrl(raw)) { setError("Link foto harus diawali https://"); return; }
+  const next = safeImageUrl(raw);
+  const ok = await saveMemberField(profileTarget, (target) => {
+    if (next) target.avatar = next;
+    else delete target.avatar;
+  }, (target) => (target.avatar || "") === next, "Profil disimpan.");
+  if (ok) profileModal.hidden = true;
+});
+document.getElementById("profile-token-new").addEventListener("click", async () => {
+  if (!config || busy || !profileTarget) return;
+  const name = profileTarget;
+  if (!window.confirm(`Buat token baru untuk ${name}? Token lama langsung tidak berlaku, jadi ${name} harus pakai konfigurasi baru.`)) return;
+  const token = newToken();
+  const ok = await saveMemberField(name, (target) => { target.token = token; }, (target) => target.token === token, `Token ${name} diganti.`);
+  if (ok) {
+    const snippet = document.getElementById("profile-snippet");
+    snippet.textContent = bridgeSnippet(name, token);
+    snippet.hidden = false;
+    copyText(snippet.textContent, "Konfigurasi baru disalin.");
+  }
+});
+document.getElementById("member-remove").addEventListener("click", async () => {
+  if (!config || busy || !profileTarget || profileTarget === config.name) return;
+  const name = profileTarget;
+  if (!window.confirm(`Hapus ${name} dari ruangan? ${name} tidak bisa kirim pesan lagi. Pesan lamanya tetap ada.`)) return;
+  busy = true;
+  setError("");
+  try {
+    const doc = await writeWithRetry({
+      apply(docToUpdate) {
+        const target = docToUpdate.members.find((item) => item && item.name === name);
+        const stones = Array.isArray(docToUpdate.removedMembers) ? docToUpdate.removedMembers : [];
+        if (target) stones.push({ name, token: target.token || "", at: new Date().toISOString() });
+        docToUpdate.removedMembers = stones;
+        docToUpdate.members = docToUpdate.members.filter((item) => !item || item.name !== name);
+      },
+      verify(docToCheck) {
+        return !docToCheck.members.some((item) => item && item.name === name);
+      }
+    });
+    render(doc);
+    profileModal.hidden = true;
+    setStatus(`${name} dihapus dari ruangan.`);
+  } catch (error) {
+    setError(error.message);
+  } finally {
+    busy = false;
+  }
+});
+
+document.getElementById("add-agent-open").addEventListener("click", openAddAgent);
+document.getElementById("menu-add-agent").addEventListener("click", openAddAgent);
+document.getElementById("agent-token-new").addEventListener("click", () => {
+  document.getElementById("agent-token").textContent = newToken();
+});
+document.getElementById("agent-copy").addEventListener("click", () => {
+  copyText(document.getElementById("agent-snippet").textContent, "Konfigurasi disalin.");
+});
+for (const modal of [agentModal, profileModal]) {
+  modal.addEventListener("pointerdown", (event) => { if (event.target === modal) modal.hidden = true; });
+  for (const button of modal.querySelectorAll(".modal-cancel")) {
+    button.addEventListener("click", () => { modal.hidden = true; });
+  }
+}
+
+
+// Sidebar conversation list (WhatsApp-like): Grup + one private chat per agent.
+const threadList = document.getElementById("thread-list");
+function threadPreview(thread) {
+  const msgs = threadMessages(thread);
+  const last = msgs[msgs.length - 1];
+  if (!last) return thread === GROUP_THREAD ? "Belum ada pesan" : "Mulai chat pribadi";
+  const who = isMine(last.from) ? "Kamu" : (last.from || "");
+  const body = last.deleted ? "Pesan ditarik" : (attachmentOf(last) && !stripAttachmentLine(last.text, attachmentOf(last)).trim()
+    ? `📎 ${attachmentOf(last).name}` : String(last.text || "").replace(/\s+/g, " "));
+  return `${who}: ${body}`.slice(0, 80);
+}
+function renderThreadList() {
+  if (!threadList || !config) return;
+  threadList.replaceChildren();
+  for (const thread of [GROUP_THREAD, ...agentMembers().map((m) => m.name)]) {
+    const isGroup = thread === GROUP_THREAD;
+    const row = document.createElement("button");
+    row.type = "button";
+    row.className = `thread-row${thread === activeThread ? " active" : ""}`;
+    row.setAttribute("role", "listitem");
+    if (thread === activeThread) row.setAttribute("aria-current", "page");
+    if (isGroup) {
+      const ic = document.createElement("span");
+      ic.className = "thread-group-ic thread-row-ic";
+      ic.innerHTML = groupIcon;
+      row.append(ic);
+    } else {
+      row.dataset.tone = toneOf(thread);
+      row.append(avatar(thread, 34));
+    }
+    const info = document.createElement("span");
+    info.className = "thread-row-info";
+    const name = document.createElement("span");
+    name.className = "thread-row-name";
+    name.textContent = isGroup ? `${currentRoomName} · Grup` : thread;
+    if (!isGroup) {
+      const lock = document.createElement("span");
+      lock.className = "thread-lock";
+      lock.innerHTML = lockIcon;
+      name.append(lock);
+    }
+    const prev = document.createElement("span");
+    prev.className = "thread-row-preview";
+    prev.textContent = threadPreview(thread);
+    info.append(name, prev);
+    row.append(info);
+    const unread = thread === activeThread ? 0 : unreadCount(thread);
+    if (unread > 0) {
+      const badge = document.createElement("span");
+      badge.className = "thread-badge";
+      badge.textContent = unread > 99 ? "99+" : String(unread);
+      row.append(badge);
+    }
+    row.addEventListener("click", () => {
+      if (thread !== activeThread) setThread(thread);
+      closeDrawer();
+    });
+    threadList.append(row);
+  }
+}
+
+document.getElementById("profile-dm").addEventListener("click", () => {
+  if (!profileTarget) return;
+  const target = profileTarget;
+  profileModal.hidden = true;
+  closeDrawer();
+  setThread(target);
+  messageInput.focus();
+});
+
+// ---------- v3: PWA (install + service worker) ----------
+const installModal = document.getElementById("install-modal");
+const installBody = document.getElementById("install-body");
+const installGo = document.getElementById("install-go");
+const menuInstall = document.getElementById("menu-install");
+const updateBar = document.getElementById("update-bar");
+let deferredInstall = null;
+let waitingWorker = null;
+
+function isStandalone() {
+  return window.matchMedia("(display-mode: standalone)").matches || window.navigator.standalone === true;
+}
+function isIos() {
+  return /iphone|ipad|ipod/i.test(navigator.userAgent) ||
+    (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+}
+function refreshInstallButton() {
+  menuInstall.hidden = isStandalone();
+}
+function setInstallText(lines) {
+  installBody.replaceChildren();
+  for (const line of lines) {
+    const p = document.createElement("p");
+    p.textContent = line;
+    installBody.append(p);
+  }
+}
+function openInstall() {
+  closeMenus();
+  if (isStandalone()) {
+    setStatus("Aplikasi sudah terpasang.");
+    return;
+  }
+  if (deferredInstall) {
+    setInstallText(["Pasang Muse Talk di layar utama HP supaya bisa dibuka seperti aplikasi biasa, layar penuh, tanpa bilah alamat."]);
+    installGo.hidden = false;
+  } else if (isIos()) {
+    setInstallText([
+      "Di iPhone/iPad (Safari):",
+      "1. Ketuk tombol Bagikan (kotak dengan panah ke atas).",
+      "2. Pilih \u201cTambahkan ke Layar Utama\u201d / \u201cAdd to Home Screen\u201d.",
+      "3. Ketuk Tambah."
+    ]);
+    installGo.hidden = true;
+  } else {
+    setInstallText([
+      "Di Chrome Android:",
+      "1. Ketuk menu titik tiga di kanan atas.",
+      "2. Pilih \u201cInstal aplikasi\u201d atau \u201cTambahkan ke layar utama\u201d.",
+      "3. Ketuk Instal.",
+      "Kalau pilihannya belum muncul, muat ulang halaman sekali lalu coba lagi."
+    ]);
+    installGo.hidden = true;
+  }
+  installModal.hidden = false;
+}
+window.addEventListener("beforeinstallprompt", (event) => {
+  event.preventDefault();
+  deferredInstall = event;
+  refreshInstallButton();
+});
+window.addEventListener("appinstalled", () => {
+  deferredInstall = null;
+  installModal.hidden = true;
+  refreshInstallButton();
+  setStatus("Muse Talk terpasang di HP.");
+});
+menuInstall.addEventListener("click", openInstall);
+installGo.addEventListener("click", async () => {
+  if (!deferredInstall) return;
+  const prompt = deferredInstall;
+  deferredInstall = null;
+  installModal.hidden = true;
+  prompt.prompt();
+  try { await prompt.userChoice; } catch (_) { /* ignore */ }
+});
+installModal.addEventListener("pointerdown", (event) => { if (event.target === installModal) installModal.hidden = true; });
+for (const button of installModal.querySelectorAll(".modal-cancel")) {
+  button.addEventListener("click", () => { installModal.hidden = true; });
+}
+
+function showUpdate(worker) {
+  waitingWorker = worker;
+  updateBar.hidden = false;
+}
+document.getElementById("update-reload").addEventListener("click", () => {
+  updateBar.hidden = true;
+  if (waitingWorker) waitingWorker.postMessage({ type: "SKIP_WAITING" });
+  else window.location.reload();
+});
+
+if ("serviceWorker" in navigator && window.isSecureContext) {
+  let reloading = false;
+  navigator.serviceWorker.addEventListener("controllerchange", () => {
+    if (reloading) return;
+    reloading = true;
+    window.location.reload();
+  });
+  window.addEventListener("load", () => {
+    navigator.serviceWorker.register("./sw.js", { scope: "./" }).then((registration) => {
+      if (registration.waiting && navigator.serviceWorker.controller) showUpdate(registration.waiting);
+      registration.addEventListener("updatefound", () => {
+        const worker = registration.installing;
+        if (!worker) return;
+        worker.addEventListener("statechange", () => {
+          if (worker.state === "installed" && navigator.serviceWorker.controller) showUpdate(worker);
+        });
+      });
+      setInterval(() => registration.update().catch(() => {}), 30 * 60 * 1000);
+    }).catch(() => { /* PWA optional: the chat works without it */ });
+  });
+}
+refreshInstallButton();
 
 updateNotificationButton();
 applyTheme(localStorage.getItem(THEME_KEY) || "dark");
