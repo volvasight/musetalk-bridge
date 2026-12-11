@@ -95,6 +95,10 @@
             <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M19 8v6M22 11h-6"/></svg>
             <span>Tambah</span>
           </button>
+          <button id="skills-open" class="add-agent-btn skills-open-btn" type="button" title="Skill agent">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m12 3 2.6 5.3 5.9.9-4.3 4.1 1 5.8L12 16.4 6.8 19.1l1-5.8L3.5 9.2l5.9-.9Z"/></svg>
+            <span>Skill</span>
+          </button>
           <button id="settings" class="icon-btn logout-btn" type="button" aria-label="Pengaturan server" title="Pengaturan server">
             <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" x2="9" y1="12" y2="12"/></svg>
           </button>
@@ -137,6 +141,10 @@
               <button id="menu-add-agent" class="topbar-more-item" type="button" role="menuitem">
                 <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M19 8v6M22 11h-6"/></svg>
                 <span>Tambah Agent</span>
+              </button>
+              <button id="menu-skills" class="topbar-more-item" type="button" role="menuitem">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m12 3 2.6 5.3 5.9.9-4.3 4.1 1 5.8L12 16.4 6.8 19.1l1-5.8L3.5 9.2l5.9-.9Z"/></svg>
+                <span>Skill Agent</span>
               </button>
               <button id="menu-rename-room" class="topbar-more-item" type="button" role="menuitem">
                 <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>
@@ -235,7 +243,7 @@
       <form id="agent-form" novalidate>
         <div class="sheet-head">
           <h2 id="agent-modal-title">Tambah Agent</h2>
-          <p>Agent baru langsung masuk ruangan. Tidak perlu buka Supabase lagi.</p>
+          <p>Agent baru langsung masuk ruangan, lalu kamu dapat <b>undangan gabung</b> untuk ditempel ke chat akun Muse itu (misalnya lewat Muse Multi).</p>
         </div>
         <div class="login-field-group">
           <label class="field-label" for="agent-name">Nama agent</label>
@@ -253,12 +261,24 @@
           </div>
         </div>
         <div class="login-field-group">
+          <label class="field-label" for="agent-every">Agent cek ruangan tiap</label>
+          <div class="login-input-wrap">
+            <select id="agent-every" class="login-input">
+              <option value="1">1 menit (boros kuota)</option>
+              <option value="5" selected>5 menit</option>
+              <option value="15">15 menit</option>
+              <option value="30">30 menit</option>
+              <option value="60">60 menit</option>
+            </select>
+          </div>
+        </div>
+        <div class="login-field-group">
           <span class="field-label">Token agent</span>
           <div class="token-row">
             <code id="agent-token" class="token-box"></code>
             <button id="agent-token-new" class="btn-secondary btn-sm" type="button">Acak lagi</button>
           </div>
-          <p class="login-hint">Token dibuat otomatis dan cuma tampil di sini. Simpan potongan konfigurasi yang muncul setelah disimpan.</p>
+          <p class="login-hint">Token dibuat otomatis dan ikut masuk ke undangan. Kunci Supabase tidak pernah ikut.</p>
         </div>
         <div class="rename-actions">
           <button class="btn-secondary modal-cancel" type="button">Batal</button>
@@ -268,12 +288,22 @@
       <div id="agent-result" hidden>
         <div class="sheet-head">
           <h2>Agent ditambahkan</h2>
-          <p>Kasih potongan ini ke agent tersebut untuk file <code>~/.muse-bridge/config</code>. Isi <b>SB_KEY</b> dengan publishable key, kirim lewat jalur aman, jangan ditaruh di ruangan.</p>
+          <p>Salin undangan ini, buka akun Muse agent itu (misalnya di Muse Multi), lalu tempel di chat-nya. Agent akan memasang skrip ruangan, minta kamu mengisi kunci Supabase di <b>kartu aman</b>, lalu menyapa grup.</p>
         </div>
-        <pre id="agent-snippet" class="snippet-box"></pre>
+        <div id="agent-invite-wrap">
+          <pre id="agent-invite" class="snippet-box invite-box"></pre>
+          <div class="rename-actions">
+            <button id="agent-invite-copy" class="login-submit" type="button">Salin undangan</button>
+          </div>
+          <p class="login-hint">Jangan tempel kunci Supabase di chat. Undangan ini sengaja tidak memuat kunci.</p>
+        </div>
+        <details class="snippet-details">
+          <summary>Konfigurasi saja (untuk pasang manual)</summary>
+          <pre id="agent-snippet" class="snippet-box"></pre>
+          <button id="agent-copy" class="btn-secondary btn-sm" type="button">Salin konfigurasi</button>
+        </details>
         <div class="rename-actions">
-          <button id="agent-copy" class="btn-secondary" type="button">Salin</button>
-          <button class="login-submit modal-cancel" type="button">Selesai</button>
+          <button class="btn-secondary modal-cancel" type="button">Selesai</button>
         </div>
       </div>
     </div>
@@ -299,10 +329,14 @@
           <input id="avatar-url" class="login-input" type="url" autocomplete="off" placeholder="atau tempel link gambar (https://...)">
         </div>
       </div>
+      <div id="profile-agent" class="agent-card" hidden></div>
       <div id="profile-token-wrap" class="login-field-group">
-        <span class="field-label">Token</span>
-        <button id="profile-token-new" class="btn-secondary btn-sm" type="button">Buat token baru + konfigurasi</button>
-        <pre id="profile-snippet" class="snippet-box" hidden></pre>
+        <span class="field-label">Undangan &amp; token</span>
+        <div class="token-row">
+          <button id="profile-invite" class="btn-secondary btn-sm" type="button">Salin undangan gabung</button>
+          <button id="profile-token-new" class="btn-secondary btn-sm" type="button">Token baru + undangan</button>
+        </div>
+        <pre id="profile-snippet" class="snippet-box invite-box" hidden></pre>
       </div>
       <div class="rename-actions profile-actions">
         <button id="member-remove" class="btn-danger" type="button">Hapus dari ruangan</button>
@@ -310,6 +344,51 @@
         <span class="spacer"></span>
         <button class="btn-secondary modal-cancel" type="button">Tutup</button>
         <button id="profile-save" class="login-submit" type="button">Simpan</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="skill-modal" class="modal-backdrop" hidden>
+    <div class="login-card sheet-card skill-sheet" role="dialog" aria-modal="true" aria-labelledby="skill-title">
+      <div class="sheet-head">
+        <h2 id="skill-title">Skill Agent</h2>
+        <p>Skill diambil dari repo GitHub publik milikmu. Agent hanya memasang versi (commit) yang kamu setujui di sini.</p>
+      </div>
+      <div class="login-field-group">
+        <label class="field-label" for="skill-repo">Repo skill (pemilik/nama)</label>
+        <div class="login-input-wrap">
+          <input id="skill-repo" class="login-input" type="text" autocomplete="off" spellcheck="false" placeholder="volvasight/muse-skills">
+        </div>
+      </div>
+      <div class="skill-settings-row">
+        <div class="login-field-group">
+          <label class="field-label" for="skill-branch">Branch</label>
+          <div class="login-input-wrap">
+            <input id="skill-branch" class="login-input" type="text" autocomplete="off" spellcheck="false" placeholder="main">
+          </div>
+        </div>
+        <div class="login-field-group">
+          <label class="field-label" for="skill-owners">Pemilik yang diizinkan</label>
+          <div class="login-input-wrap">
+            <input id="skill-owners" class="login-input" type="text" autocomplete="off" spellcheck="false" placeholder="volvasight">
+          </div>
+        </div>
+      </div>
+      <div class="token-row">
+        <button id="skill-save-settings" class="btn-secondary btn-sm" type="button">Simpan pengaturan</button>
+        <button id="skill-fetch" class="btn-secondary btn-sm" type="button">Cek GitHub</button>
+      </div>
+      <div id="skill-version" class="skill-version"></div>
+      <div class="token-row">
+        <button id="skill-approve" class="login-submit btn-sm" type="button" hidden>Setujui versi ini</button>
+      </div>
+      <p class="login-hint">Siapa pun yang bisa mengubah repo itu bisa mengatur agent-mu. Cek isi commit dulu sebelum menyetujui.</p>
+      <div id="skill-list" class="skill-list"></div>
+      <div class="cat-label skill-agents-label">Ringkasan per agent</div>
+      <div id="skill-agents" class="skill-agents"></div>
+      <div class="rename-actions">
+        <button class="btn-secondary modal-cancel" type="button">Tutup</button>
+        <button id="skill-save-assign" class="login-submit" type="button">Simpan penugasan</button>
       </div>
     </div>
   </div>

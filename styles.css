@@ -2,6 +2,7 @@
   Muse Talk Bridge — AMOLED Neumorphic / Material 3 skin
   Original app: https://github.com/fnatyx/musetalk-bridge (MIT, (c) fnatyx).
   UI v3: grup + chat pribadi, kirim pribadi ke semua agent, PWA.
+  UI v4: undangan gabung, kartu status agent, hub skill dari GitHub.
 */
 
 /* ---------- Tokens ---------- */
@@ -679,3 +680,69 @@ select.login-input option { background: var(--surface-2); color: var(--text); }
 .update-bar[hidden], .thread-bar:empty { display: none; }
 @media (min-width: 901px) { .thread-bar { padding: 10px 20px; } }
 @media (max-width: 380px) { .thread-tab { height: 34px; font-size: 12px; } }
+
+/* ---------- v4: agent cards, invitation, skill hub ---------- */
+.presence-dot.is-idle { background: #e6b84d; }
+.presence-dot.is-pending { background: transparent; border-color: var(--text-3); border-style: dashed; }
+.member-item { align-items: flex-start; }
+.member-item .member-avatar-wrap { margin-top: 2px; }
+.member-info { flex: 1; }
+.member-item.state-pending .member-state-line { color: var(--accent); }
+.agent-chips { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 4px; }
+.agent-chip {
+  display: inline-flex; align-items: center; height: 20px; padding: 0 8px; border-radius: 10px;
+  font-size: 11px; font-weight: 600; color: var(--text-2); background: var(--surface-2);
+  box-shadow: var(--neu-pressed); white-space: nowrap; max-width: 100%; overflow: hidden; text-overflow: ellipsis;
+}
+.agent-chip.is-ok { color: var(--success); }
+.agent-chip.is-sync, .agent-chip.is-wait { color: #e6b84d; }
+[data-theme="light"] .agent-chip.is-sync, [data-theme="light"] .agent-chip.is-wait { color: #8f4d00; }
+.agent-chip.chip-quota { color: var(--accent); }
+.skills-open-btn { margin-left: 0; }
+
+.agent-card { margin: 0 0 14px; padding: 12px 14px; border-radius: 18px; background: var(--surface); box-shadow: var(--neu-inset); }
+.agent-card-dl { display: grid; grid-template-columns: max-content 1fr; gap: 6px 12px; margin: 0 0 8px; font-size: 13px; }
+.agent-card-dl dt { color: var(--text-3); font-weight: 600; }
+.agent-card-dl dd { margin: 0; color: var(--text); overflow-wrap: anywhere; }
+.invite-box { max-height: 38vh; overflow-y: auto; font-family: inherit; font-size: 13px; line-height: 1.5; }
+.snippet-details { margin: 6px 0 12px; }
+.snippet-details summary { cursor: pointer; color: var(--text-2); font-size: 13px; font-weight: 600; padding: 6px; }
+.snippet-details .snippet-box { margin-top: 8px; }
+#agent-invite-wrap .rename-actions { margin-bottom: 6px; }
+
+.skill-sheet { max-width: 560px; }
+.skill-settings-row { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.skill-version { margin: 6px 0 8px; padding: 10px 12px; border-radius: 16px; background: var(--surface); box-shadow: var(--neu-inset); }
+.skill-line { margin: 0 0 4px; font-size: 13px; line-height: 1.45; color: var(--text-2); }
+.skill-line:last-child { margin-bottom: 0; }
+.skill-line.is-ok { color: var(--success); }
+.skill-line.is-warn { color: #e6b84d; }
+[data-theme="light"] .skill-line.is-warn { color: #8f4d00; }
+.skill-list { display: flex; flex-direction: column; gap: 10px; margin: 10px 0 14px; }
+.skill-card { padding: 12px 14px; border-radius: 18px; background: var(--surface-1); box-shadow: var(--neu-raised-sm); }
+.skill-card-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
+.skill-card-head strong { font-size: 15px; }
+.skill-card-head code { font-size: 12px; color: var(--text-3); font-family: ui-monospace, Menlo, Consolas, monospace; }
+.skill-desc { margin: 6px 0 0; font-size: 13px; line-height: 1.45; color: var(--text-2); }
+.skill-meta { margin: 4px 0 0; font-size: 11.5px; color: var(--text-3); }
+.skill-toggles { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
+.skill-toggle {
+  height: 34px; padding: 0 12px 0 5px; border-radius: 17px; display: inline-flex; align-items: center; gap: 6px;
+  font: inherit; font-size: 12.5px; font-weight: 600; color: var(--text-2); background: var(--surface-1);
+  box-shadow: var(--neu-raised-sm); border: 1px solid transparent; cursor: pointer;
+}
+.skill-toggle .avatar-fallback { width: 22px !important; height: 22px !important; font-size: 10px; box-shadow: none; }
+.skill-toggle.on {
+  color: var(--text); box-shadow: var(--neu-pressed);
+  background: color-mix(in srgb, var(--tone, var(--accent)) 24%, var(--surface)); border-color: var(--tone, var(--accent));
+}
+.skill-toggle.on::after { content: "✓"; font-size: 12px; color: var(--tone, var(--accent)); }
+.skill-agents-label { margin: 4px 0 6px; }
+.skill-agents { display: flex; flex-direction: column; gap: 6px; margin-bottom: 14px; }
+.skill-agent-row { display: flex; align-items: center; gap: 8px; font-size: 13px; color: var(--text-2); }
+.skill-agent-row .avatar-fallback { width: 24px !important; height: 24px !important; font-size: 10px; flex-shrink: 0; }
+.skill-agent-info { min-width: 0; overflow-wrap: anywhere; }
+@media (max-width: 480px) {
+  .skill-settings-row { grid-template-columns: 1fr; gap: 0; }
+  .members-head { flex-wrap: wrap; }
+}
