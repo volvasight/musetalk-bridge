@@ -68,35 +68,35 @@
 }
 
 
-/* Tema Krem — terinspirasi Muse Multi: krem, teal, kuning mustard, koral, navigasi hitam */
+/* Tema Senja — ungu senja, peach, motif kawung (batik) */
 [data-theme="krem"] {
   color-scheme: light;
-  --bg: #fbf3df;
-  --surface: #fffaf0;
-  --surface-1: #fffdf7;
-  --surface-2: #f6ecd2;
-  --surface-3: #efe2c2;
-  --text: #1d1d1b;
-  --text-2: #4a4a44;
-  --text-3: #6b6a60;
-  --outline: rgba(44, 116, 101, 0.18);
-  --outline-strong: #2c7465;
-  --accent: #2c7465;
-  --accent-strong: #1f5a4e;
+  --bg: #f4f1fb;
+  --surface: #ffffff;
+  --surface-1: #fbfaff;
+  --surface-2: #ece6f7;
+  --surface-3: #e0d8f2;
+  --text: #221e33;
+  --text-2: #463f5e;
+  --text-3: #6b6584;
+  --outline: rgba(75, 59, 143, 0.16);
+  --outline-strong: #4b3b8f;
+  --accent: #4b3b8f;
+  --accent-strong: #33286a;
   --on-accent: #ffffff;
-  --accent-container: #f5b533;
-  --on-accent-container: #1d1d1b;
-  --success: #2c7465;
-  --error: #c2334b;
-  --error-container: #fde4e8;
-  --scrim: rgba(29, 29, 27, 0.4);
-  --neu-raised: 0 2px 0 rgba(29, 29, 27, 0.06);
-  --neu-raised-sm: none;
+  --accent-container: #ff9a76;
+  --on-accent-container: #221e33;
+  --success: #2f8f6f;
+  --error: #c23a5a;
+  --error-container: #fce4ea;
+  --scrim: rgba(34, 30, 51, 0.4);
+  --neu-raised: 0 4px 14px rgba(75, 59, 143, 0.10);
+  --neu-raised-sm: 0 2px 6px rgba(75, 59, 143, 0.08);
   --neu-inset: none;
   --neu-pressed: none;
-  --glow: none;
-  --state-hover: rgba(44, 116, 101, 0.06);
-  --state-press: rgba(44, 116, 101, 0.12);
+  --glow: 0 6px 18px rgba(255, 154, 118, 0.35);
+  --state-hover: rgba(75, 59, 143, 0.06);
+  --state-press: rgba(75, 59, 143, 0.12);
 }
 
 /* Per-member tones (set by data-tone 0-7) */
@@ -780,21 +780,19 @@ select.login-input option { background: var(--surface-2); color: var(--text); }
 }
 
 /* Tema Krem: detail komponen */
-[data-theme="krem"] .ai-topbar { background: #2c7465; color: #fff; border-bottom: 0; border-radius: 0 0 28px 28px; position: relative; overflow: hidden; }
-[data-theme="krem"] .ai-topbar::after { content: ""; position: absolute; right: -40px; top: -50px; width: 130px; height: 130px; border-radius: 50%; background: #f5b533; z-index: -1; }
-[data-theme="krem"] .ai-topbar::before { content: ""; position: absolute; right: 90px; bottom: -60px; width: 90px; height: 90px; border-radius: 50%; background: #f07386; z-index: -1; }
-[data-theme="krem"] .ai-topbar { isolation: isolate; }
-[data-theme="krem"] .ai-topbar .icon-btn, [data-theme="krem"] .ai-topbar .mobile-menu-btn { color: #fff; background: rgba(255,255,255,0.14); }
-[data-theme="krem"] .member-stack { background: #fffaf0; }
-[data-theme="krem"] .ai-sidebar { background: #fbf3df; border-right: 2px solid rgba(44,116,101,0.25); }
-[data-theme="krem"] .sidebar-members, [data-theme="krem"] .agent-card { background: #fffaf0; border: 2px solid #2c7465; }
-[data-theme="krem"] .live-tag { background: #fde7a8; color: #1f5a4e; }
-[data-theme="krem"] .nav-row.active { background: #1d1d1b; color: #fbf3df; }
-[data-theme="krem"] .login-submit, [data-theme="krem"] .send-btn { background: #f5b533; color: #1d1d1b; border: 2px solid #1d1d1b; }
-[data-theme="krem"] .btn-secondary { background: #fffaf0; color: #2c7465; border: 2px solid #2c7465; }
-[data-theme="krem"] .login-card { background: #fffaf0; border: 2px solid #2c7465; }
-[data-theme="krem"] .composer-input, [data-theme="krem"] .login-input-wrap { background: #fffdf7; border: 2px solid rgba(44,116,101,0.35); }
-[data-theme="krem"] .muse-bubble, [data-theme="krem"] .owner-bubble { background: color-mix(in srgb, var(--tone, var(--accent)) 14%, #fffaf0); border: 2px solid color-mix(in srgb, var(--tone, var(--accent)) 45%, transparent); }
-[data-theme="krem"] .topbar-more-menu, [data-theme="krem"] .plus-popover { box-shadow: 0 12px 30px rgba(29,29,27,0.18); border: 2px solid #2c7465; }
-[data-theme="krem"] [data-tone="0"] { --tone: #c2334b; }
-[data-theme="krem"] [data-tone="4"] { --tone: #2c7465; }
+[data-theme="krem"] .ai-topbar { background: linear-gradient(135deg, #4b3b8f, #7a5bc7); color: #fff; border-bottom: 0; border-radius: 0 0 28px 28px; position: relative; overflow: hidden; isolation: isolate; }
+[data-theme="krem"] .ai-topbar::after { content: ""; position: absolute; right: -30px; top: 50%; transform: translateY(-50%); width: 140px; height: 140px; background: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Cg transform='rotate(45 50 50)' fill='%23ffffff' fill-opacity='.16'%3E%3Cpath d='M50 8c14 0 14 34 0 34S36 8 50 8z'/%3E%3Cpath d='M50 58c14 0 14 34 0 34s-14-34 0-34z'/%3E%3Cpath d='M8 50c0-14 34-14 34 0S8 64 8 50z'/%3E%3Cpath d='M58 50c0-14 34-14 34 0s-34 14-34 0z'/%3E%3C/g%3E%3Ccircle cx='50' cy='50' r='5' fill='%23ff9a76'/%3E%3C/svg%3E") center/contain no-repeat; z-index: -1; }
+[data-theme="krem"] .ai-topbar .icon-btn, [data-theme="krem"] .ai-topbar .mobile-menu-btn { color: #fff; background: rgba(255,255,255,0.16); }
+[data-theme="krem"] .member-stack { background: #ffffff; }
+[data-theme="krem"] .ai-sidebar { background: #f4f1fb; border-right: 1px solid rgba(75,59,143,0.18); }
+[data-theme="krem"] .sidebar-members, [data-theme="krem"] .agent-card { background: #ffffff; border: 1px solid #d6ccf0; box-shadow: 0 4px 14px rgba(75,59,143,0.08); }
+[data-theme="krem"] .live-tag { background: #ffe1d6; color: #8a3a1e; }
+[data-theme="krem"] .nav-row.active { background: #2e2457; color: #f4f1fb; }
+[data-theme="krem"] .login-submit, [data-theme="krem"] .send-btn { background: #ff9a76; color: #221e33; border: 0; box-shadow: 0 6px 18px rgba(255,154,118,0.35); }
+[data-theme="krem"] .btn-secondary { background: #ffffff; color: #4b3b8f; border: 1.5px solid #4b3b8f; }
+[data-theme="krem"] .login-card { background: #ffffff; border: 1px solid #d6ccf0; box-shadow: 0 10px 30px rgba(75,59,143,0.12); }
+[data-theme="krem"] .composer-input, [data-theme="krem"] .login-input-wrap { background: #fbfaff; border: 1.5px solid rgba(75,59,143,0.25); }
+[data-theme="krem"] .muse-bubble, [data-theme="krem"] .owner-bubble { background: color-mix(in srgb, var(--tone, var(--accent)) 13%, #ffffff); border: 1px solid color-mix(in srgb, var(--tone, var(--accent)) 35%, transparent); }
+[data-theme="krem"] .topbar-more-menu, [data-theme="krem"] .plus-popover { box-shadow: 0 12px 30px rgba(34,30,51,0.18); border: 1px solid #d6ccf0; }
+[data-theme="krem"] [data-tone="0"] { --tone: #c23a5a; }
+[data-theme="krem"] [data-tone="4"] { --tone: #4b3b8f; }
