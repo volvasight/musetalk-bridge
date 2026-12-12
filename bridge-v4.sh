@@ -10,6 +10,10 @@
 #  - v4: `skills sync` memasang skill yang ditugaskan Kyra, HANYA dari commit
 #        yang ia setujui di web, ke ~/workspace/custom-skills/musetalk-<nama>/.
 #        File skill hanya disimpan sebagai data (tidak pernah dijalankan).
+#  - v4.7: banyak repo skill aktif bersamaan (doc.skills.sources + assign
+#        "pemilik/repo::jalur"); tiap skill dari commit repo asalnya. Folder
+#        tanpa penanda tidak pernah dihapus (salinan senama dipindah ke
+#        skill-backups/ di folder config). SKILL_OWNERS kosong = ikut ruangan.
 #  - v4: `check` memberi tahu bila ada versi/penugasan skill baru, dan
 #        mengirim tanda hadir paling sering tiap HEARTBEAT_SEC (default 600 dtk).
 #  - v4: kunci bisa disimpan di koneksi aman Muse (MUSE_CONNECTION), jadi tidak
@@ -262,7 +266,7 @@ import urllib.request
 REPO_RE = re.compile(r"^([A-Za-z0-9][A-Za-z0-9-]{0,38})/([A-Za-z0-9._-]{1,100})$")
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 SEG_RE = re.compile(r"^[A-Za-z0-9_-][A-Za-z0-9._-]*$")
-MAX_FILES, MAX_FILE, MAX_TOTAL = 50, 256 * 1024, 1024 * 1024
+MAX_FILES, MAX_FILE, MAX_TOTAL = 200, 256 * 1024, 1024 * 1024
 MARKER = ".musetalk-skill.json"
 
 def env_host(name, default):
@@ -314,129 +318,210 @@ if not me or me[0].get("token") != token:
     die("ERR: nama/token Muse tidak cocok")
 
 cfg = doc.get("skills") if isinstance(doc.get("skills"), dict) else {}
-repo = str(cfg.get("repo", ""))
-commit = str(cfg.get("approvedCommit", ""))
-doc_owners = [str(o).lower() for o in cfg.get("allowedOwners", []) if isinstance(o, str)]
 local_owners = [o.strip().lower() for o in re.split(r"[\s,]+", os.environ.get("SKILL_OWNERS", "")) if o.strip()]
-assignments = cfg.get("assignments") if isinstance(cfg.get("assignments"), dict) else {}
-assigned_raw = assignments.get(name, []) if isinstance(assignments.get(name, []), list) else []
-assigned = [p for p in assigned_raw if isinstance(p, str) and valid_path(p)]
-skipped = [p for p in assigned_raw if p not in assigned]
 manifest_path = os.environ["SKILLS_MANIFEST"]
-try:
-    prev = json.load(open(manifest_path, encoding="utf-8"))
-except Exception:
-    prev = {"skills": {}}
-prev_skills = prev.get("skills", {}) if isinstance(prev.get("skills"), dict) else {}
+# ---- multi-repo skills core (v4.7) ----
+# doc.skills.sources = [{repo, branch, approvedCommit, catalog}], doc.skills.assign = {agent: ["owner/repo::path"]}.
+# Without sources the legacy single-repo fields (repo/approvedCommit/catalog/assignments) are used.
+def _sk_vp(p, depth=3):
+    parts = str(p).split("/")
+    return 1 <= len(parts) <= depth and all(_SK_SEG.match(x) and ".." not in x for x in parts)
 
-if sub == "list":
-    print(f"repo skill: {repo or '-'}  disetujui: {commit[:7] or '-'}  pemilik diizinkan: {', '.join(doc_owners) or '-'}")
-    print("ditugaskan ke saya: " + (", ".join(assigned) or "-"))
-    print(f"terpasang: {', '.join(sorted(prev_skills)) or '-'} @ {str(prev.get('commit', ''))[:7] or '-'}")
-    sys.exit(0)
+_SK_REPO = re.compile(r"^([A-Za-z0-9][A-Za-z0-9-]{0,38})/([A-Za-z0-9._-]{1,100})$")
+_SK_SHA = re.compile(r"^[0-9a-f]{40}$")
+_SK_SEG = re.compile(r"^[A-Za-z0-9_-][A-Za-z0-9._-]*$")
 
-if not commit:
-    print("belum ada versi skill yang disetujui Kyra; tidak ada yang dipasang")
-    sys.exit(0)
-match = REPO_RE.match(repo)
-if not match or not SHA_RE.match(commit):
-    die("ERR: pengaturan skill di ruangan tidak valid (repo/commit)")
-owner, repo_name = match.group(1), match.group(2)
-if owner.lower() not in doc_owners:
-    die(f"ERR: pemilik repo {owner} tidak ada di daftar pemilik yang diizinkan di ruangan")
-if local_owners and owner.lower() not in local_owners:
-    die(f"ERR: pemilik repo {owner} tidak diizinkan oleh SKILL_OWNERS di config lokal")
+def _sk_paths(cat):
+    return {c.get("path") for c in (cat if isinstance(cat, list) else []) if isinstance(c, dict) and isinstance(c.get("path"), str)}
 
-skills_dir = os.path.abspath(os.path.expanduser(os.environ["SKILLS_DIR"]))
-os.makedirs(skills_dir, exist_ok=True)
-
-def dir_name(path, taken):
-    base = re.sub(r"[^a-z0-9-]+", "-", path.split("/")[-1].lower()).strip("-")[:40] or "skill"
-    out = f"musetalk-{base}"
-    if out in taken:
-        out = f"{out}-{hashlib.sha1(path.encode()).hexdigest()[:6]}"
-    taken.add(out)
+def skill_sources(cfg):
+    out, seen = [], set()
+    for s in (cfg.get("sources") if isinstance(cfg.get("sources"), list) else []):
+        if not isinstance(s, dict): continue
+        repo, commit = str(s.get("repo", "")), str(s.get("approvedCommit", ""))
+        m = _SK_REPO.match(repo)
+        if not m or not _SK_SHA.match(commit) or repo.lower() in seen: continue
+        seen.add(repo.lower())
+        out.append({"repo": repo, "owner": m.group(1), "name": m.group(2), "commit": commit, "paths": _sk_paths(s.get("catalog"))})
+    if not out:
+        repo, commit = str(cfg.get("repo", "")), str(cfg.get("approvedCommit", ""))
+        m = _SK_REPO.match(repo)
+        if m and _SK_SHA.match(commit):
+            out.append({"repo": repo, "owner": m.group(1), "name": m.group(2), "commit": commit, "paths": _sk_paths(cfg.get("catalog"))})
     return out
 
-staging = tempfile.mkdtemp(prefix=".musetalk-staging-", dir=skills_dir)
-installed = {}
-try:
-    entries = []
-    if assigned:
-        tree = json.loads(gh(f"{GH_API}/repos/{owner}/{repo_name}/git/trees/{commit}?recursive=1", 8 * 1024 * 1024))
-        entries = tree.get("tree", []) if isinstance(tree, dict) else []
-    taken = set()
-    for path in assigned:
-        files = [e for e in entries if isinstance(e, dict) and e.get("type") == "blob"
-                 and str(e.get("path", "")).startswith(path + "/")]
-        if not any(e.get("path") == f"{path}/SKILL.md" for e in files):
-            print(f"lewati {path}: tidak ada SKILL.md di versi {commit[:7]}")
-            continue
-        total = 0
-        picked = []
-        for e in files:
-            rel = e["path"][len(path) + 1:]
-            parts = rel.split("/")
-            if e.get("mode") == "120000" or not all(SEG_RE.match(p) and ".." not in p for p in parts) or len(parts) > 4:
-                print(f"lewati berkas {e['path']} (nama/jenis tidak diizinkan)")
-                continue
-            size = int(e.get("size", 0))
-            if size > MAX_FILE:
-                print(f"lewati berkas {e['path']} (lebih dari 256 KB)")
-                continue
-            total += size
-            picked.append((rel, e["path"]))
-        if len(picked) > MAX_FILES or total > MAX_TOTAL:
-            die(f"ERR: skill {path} terlalu besar (maks {MAX_FILES} berkas / 1 MB)")
-        target = dir_name(path, taken)
-        stage_dir = os.path.join(staging, target)
-        for rel, full in picked:
-            quoted = "/".join(urllib.parse.quote(p) for p in full.split("/"))
-            data = gh(f"{GH_RAW}/{owner}/{repo_name}/{commit}/{quoted}", MAX_FILE)
-            dest = os.path.join(stage_dir, *rel.split("/"))
-            if not os.path.abspath(dest).startswith(stage_dir + os.sep):
-                die("ERR: jalur berkas skill tidak aman")
-            os.makedirs(os.path.dirname(dest), exist_ok=True)
-            with open(dest, "wb") as handle:
-                handle.write(data)
-            os.chmod(dest, 0o644)  # data saja, tidak pernah dijalankan
-        with open(os.path.join(stage_dir, MARKER), "w", encoding="utf-8") as handle:
-            json.dump({"repo": repo, "commit": commit, "path": path, "files": [r for r, _ in picked]}, handle)
-        installed[path] = {"dir": target, "files": len(picked)}
+def skill_assigned(cfg, name, sources):
+    """-> ([(source, path)], skipped)"""
+    by = {s["repo"].lower(): s for s in sources}
+    got, skipped, seen = [], [], set()
+    multi = isinstance(cfg.get("sources"), list) and bool(cfg.get("sources")) and isinstance(cfg.get("assign"), dict)
+    if multi:
+        raw = cfg["assign"].get(name) if isinstance(cfg["assign"].get(name), list) else []
+        pairs = []
+        for x in raw:
+            if isinstance(x, str) and "::" in x: pairs.append(tuple(x.split("::", 1)))
+            else: skipped.append(x)
+    else:
+        asg = cfg.get("assignments") if isinstance(cfg.get("assignments"), dict) else {}
+        raw = asg.get(name) if isinstance(asg.get(name), list) else []
+        legacy = sources[0]["repo"] if sources else ""
+        pairs = [(legacy, x) for x in raw if isinstance(x, str)]
+        skipped += [x for x in raw if not isinstance(x, str)]
+    for repo, path in pairs:
+        s = by.get(str(repo).lower())
+        if not s or not _sk_vp(path) or (s["paths"] and path not in s["paths"]):
+            skipped.append(f"{repo}::{path}"); continue
+        key = f"{s['repo']}::{path}"
+        if key in seen: continue
+        seen.add(key); got.append((s, path))
+    return got, skipped
 
-    # Semua unduhan berhasil: baru ganti folder lama.
-    for path, info in installed.items():
-        dest = os.path.join(skills_dir, info["dir"])
-        if os.path.lexists(dest):
-            if os.path.islink(dest) or not os.path.exists(os.path.join(dest, MARKER)):
-                die(f"ERR: {dest} sudah ada dan bukan skill dari Muse Talk; tidak ditimpa")
-            shutil.rmtree(dest)
-        os.rename(os.path.join(staging, info["dir"]), dest)
-    removed = []
-    keep_dirs = {info["dir"] for info in installed.values()}
-    for path, info in prev_skills.items():
-        old = os.path.join(skills_dir, str(info.get("dir", "")))
-        if (path not in installed and info.get("dir") not in keep_dirs and str(info.get("dir", "")).startswith("musetalk-")
-                and os.path.isdir(old) and not os.path.islink(old) and os.path.exists(os.path.join(old, MARKER))):
-            shutil.rmtree(old)
-            removed.append(path)
-finally:
-    shutil.rmtree(staging, ignore_errors=True)
+def manifest_ids(man):
+    sk = man.get("skills") if isinstance(man.get("skills"), dict) else {}
+    out = {}
+    for k, v in sk.items():
+        if not isinstance(v, dict): continue
+        if "::" in k: out[k] = v
+        else: out[f"{man.get('repo', '')}::{k}"] = dict(v, repo=str(man.get("repo", "")), commit=str(man.get("commit", "")), path=k)
+    return out
 
-manifest = {"repo": repo, "commit": commit, "syncedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "skills": installed}
-with open(manifest_path, "w", encoding="utf-8") as handle:
-    json.dump(manifest, handle)
+def skill_wanted(cfg, name):
+    sources = skill_sources(cfg)
+    got, skipped = skill_assigned(cfg, name, sources)
+    return sources, {f"{s['repo']}::{p}": s["commit"] for s, p in got}, skipped
+
+def skill_notice_text(cfg, name, man, cmd):
+    sources, wanted, _ = skill_wanted(cfg, name)
+    inst = {k: str(v.get("commit", "")) for k, v in manifest_ids(man).items()}
+    if not sources or (not wanted and not inst) or wanted == inst: return ""
+    vers = ", ".join(f"{s['repo']}@{s['commit'][:7]}" for s in sources)
+    return (f"[SKILL] Ada versi/penugasan skill baru dari Kyra ({vers}; ditugaskan: "
+            f"{', '.join(k.split('::', 1)[1] for k in sorted(wanted)) or '-'}). Jalankan: {cmd} skills sync")
+
+def skill_status_fields(man, cfg=None):
+    ids = manifest_ids(man)
+    if not ids and not man: return {}
+    commits = {}
+    for v in ids.values():
+        if v.get("repo"): commits[str(v["repo"])] = str(v.get("commit", ""))
+    legacy = str((cfg or {}).get("repo", "")) or str(man.get("repo", ""))
+    lc = commits.get(legacy) or (next(iter(commits.values())) if commits else str(man.get("commit", "")))
+    return {"skillIds": sorted(ids), "skillsCommits": commits, "skillsCommit": lc,
+            "skills": sorted({str(v.get("path", k.split("::", 1)[-1])) for k, v in ids.items()})}
+
+def skill_sync(cfg, name, gh, gh_api, gh_raw, skills_dir, manifest_path, local_owners, limits, die, log=print):
+    max_files, max_file, max_total, marker = limits
+    sources, _, skipped = skill_wanted(cfg, name)
+    got, _ = skill_assigned(cfg, name, sources)
+    try: prev = json.load(open(manifest_path, encoding="utf-8"))
+    except Exception: prev = {}
+    prev_ids = manifest_ids(prev if isinstance(prev, dict) else {})
+    if not sources:
+        log("belum ada versi skill yang disetujui Kyra; tidak ada yang dipasang"); return None
+    for s, _p in got:
+        if local_owners and s["owner"].lower() not in local_owners:
+            die(f"ERR: pemilik repo {s['owner']} tidak diizinkan oleh daftar pemilik lokal")
+    bases = {}
+    for s, p in got:
+        b = re.sub(r"[^a-z0-9-]+", "-", p.split("/")[-1].lower()).strip("-")[:40] or "skill"
+        bases.setdefault(b, set()).add(s["repo"].lower())
+    os.makedirs(skills_dir, exist_ok=True)
+    staging = tempfile.mkdtemp(prefix=".musetalk-staging-", dir=skills_dir)
+    installed, taken, removed, backed = {}, set(), [], []
+    try:
+        trees = {}
+        for s, path in got:
+            if s["repo"] not in trees:
+                t = json.loads(gh(f"{gh_api}/repos/{s['owner']}/{s['name']}/git/trees/{s['commit']}?recursive=1", 8 << 20))
+                trees[s["repo"]] = t.get("tree", []) if isinstance(t, dict) else []
+            entries = trees[s["repo"]]
+            files = [e for e in entries if isinstance(e, dict) and e.get("type") == "blob" and str(e.get("path", "")).startswith(path + "/")]
+            if not any(e.get("path") == path + "/SKILL.md" for e in files):
+                log(f"lewati {s['repo']}::{path}: tidak ada SKILL.md di {s['commit'][:7]}"); continue
+            picked, total = [], 0
+            for e in files:
+                rel = e["path"][len(path) + 1:]
+                if e.get("mode") == "120000" or not _sk_vp(rel, 6) or int(e.get("size", 0)) > max_file:
+                    log(f"lewati berkas {e['path']}"); continue
+                total += int(e.get("size", 0)); picked.append((rel, e["path"]))
+            if len(picked) > max_files or total > max_total: die(f"ERR: skill {path} terlalu besar (maks {max_files} berkas)")
+            b = re.sub(r"[^a-z0-9-]+", "-", path.split("/")[-1].lower()).strip("-")[:40] or "skill"
+            d = f"musetalk-{b}" if len(bases.get(b, ())) <= 1 else f"musetalk-{s['owner'].lower()}-{b}"
+            if d in taken: d += "-" + hashlib.sha1(f"{s['repo']}::{path}".encode()).hexdigest()[:6]
+            taken.add(d); sd = os.path.join(staging, d)
+            for rel, full in picked:
+                data = gh(f"{gh_raw}/{s['owner']}/{s['name']}/{s['commit']}/" + "/".join(urllib.parse.quote(x) for x in full.split("/")), max_file)
+                dest = os.path.join(sd, *rel.split("/"))
+                if not os.path.abspath(dest).startswith(sd + os.sep): die("ERR: jalur berkas skill tidak aman")
+                os.makedirs(os.path.dirname(dest), exist_ok=True)
+                with open(dest, "wb") as fh: fh.write(data)
+                os.chmod(dest, 0o644)  # data saja, tidak pernah dijalankan
+            with open(os.path.join(sd, marker), "w", encoding="utf-8") as fh:
+                json.dump({"repo": s["repo"], "commit": s["commit"], "path": path, "files": [r for r, _ in picked]}, fh)
+            installed[f"{s['repo']}::{path}"] = {"dir": d, "files": len(picked), "repo": s["repo"], "commit": s["commit"], "path": path}
+        # Check every target before touching anything.
+        for info in installed.values():
+            dest = os.path.join(skills_dir, info["dir"])
+            if os.path.islink(dest): die(f"ERR: {dest} adalah symlink; tidak ditimpa")
+            if os.path.lexists(dest) and not os.path.exists(os.path.join(dest, marker)) and \
+               not (os.path.isdir(dest) and os.path.exists(os.path.join(dest, "SKILL.md"))):
+                die(f"ERR: {dest} sudah ada dan bukan skill; tidak ditimpa")
+        backup_root = os.path.join(os.path.dirname(os.path.abspath(manifest_path)), "skill-backups")
+        for info in installed.values():
+            dest = os.path.join(skills_dir, info["dir"])
+            if os.path.lexists(dest):
+                if os.path.exists(os.path.join(dest, marker)): shutil.rmtree(dest)
+                else:  # unmanaged copy of the same skill: keep a backup, never delete it
+                    os.makedirs(backup_root, exist_ok=True)
+                    bk = os.path.join(backup_root, f"{info['dir']}-{int(time.time())}")
+                    shutil.move(dest, bk); backed.append(bk)
+            os.rename(os.path.join(staging, info["dir"]), dest)
+        keep = {i["dir"] for i in installed.values()}
+        for k, info in prev_ids.items():
+            d = str(info.get("dir", "")); old = os.path.join(skills_dir, d)
+            if k not in installed and d not in keep and d.startswith("musetalk-") and os.path.isdir(old) \
+               and not os.path.islink(old) and os.path.exists(os.path.join(old, marker)):
+                shutil.rmtree(old); removed.append(k)
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
+    used = {}
+    for i in installed.values(): used[i["repo"]] = i["commit"]
+    legacy = str(cfg.get("repo", ""))
+    man = {"version": 2, "syncedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "sources": used,
+           "repo": legacy if legacy in used else (next(iter(used)) if used else legacy),
+           "commit": used.get(legacy) or (next(iter(used.values())) if used else str(cfg.get("approvedCommit", ""))),
+           "skills": installed}
+    with open(manifest_path, "w", encoding="utf-8") as fh: json.dump(man, fh)
+    log("skill tersinkron: " + (", ".join(f"{k.split('::', 1)[1]} ({i['repo']}@{i['commit'][:7]}) -> {i['dir']}" for k, i in installed.items()) or "tidak ada skill ditugaskan"))
+    if removed: log("dihapus: " + ", ".join(removed))
+    if backed: log("salinan lama tanpa penanda dipindah ke cadangan: " + ", ".join(backed))
+    if skipped: log("diabaikan (repo belum disetujui / jalur tidak ada): " + ", ".join(map(str, skipped)))
+    return man
+# ---- end multi-repo skills core ----
+
+sources, wanted, skipped = skill_wanted(cfg, name)
+if sub == "list":
+    print("repo disetujui: " + (", ".join(f"{s['repo']}@{s['commit'][:7]}" for s in sources) or "-"))
+    print("ditugaskan ke saya: " + (", ".join(sorted(wanted)) or "-"))
+    try:
+        prev = json.load(open(manifest_path, encoding="utf-8"))
+    except Exception:
+        prev = {}
+    inst = manifest_ids(prev if isinstance(prev, dict) else {})
+    print("terpasang: " + (", ".join(f"{k}@{str(v.get('commit', ''))[:7]}" for k, v in sorted(inst.items())) or "-"))
+    if skipped:
+        print("diabaikan: " + ", ".join(map(str, skipped)))
+    sys.exit(0)
+
+skills_dir = os.path.abspath(os.path.expanduser(os.environ["SKILLS_DIR"]))
+skill_sync(cfg, name, gh, GH_API, GH_RAW, skills_dir, manifest_path, local_owners,
+           (MAX_FILES, MAX_FILE, MAX_TOTAL, MARKER), die)
 try:
     st = json.load(open(os.environ["STATE"], encoding="utf-8"))
 except Exception:
     st = {}
 st["skills_notice"] = ""
 json.dump(st, open(os.environ["STATE"], "w", encoding="utf-8"))
-print(f"skill tersinkron @ {commit[:7]}: " + (", ".join(f"{p} -> {i['dir']}" for p, i in installed.items()) or "tidak ada skill ditugaskan"))
-if removed:
-    print("dihapus: " + ", ".join(removed))
-if skipped:
-    print("diabaikan (jalur tidak valid): " + ", ".join(map(str, skipped)))
 PYEOF
   SYNC_STATUS=$?
   set -e
@@ -530,22 +615,189 @@ def load_manifest():
     except Exception:
         return {}
 
+# ---- multi-repo skills core (v4.7) ----
+# doc.skills.sources = [{repo, branch, approvedCommit, catalog}], doc.skills.assign = {agent: ["owner/repo::path"]}.
+# Without sources the legacy single-repo fields (repo/approvedCommit/catalog/assignments) are used.
+def _sk_vp(p, depth=3):
+    parts = str(p).split("/")
+    return 1 <= len(parts) <= depth and all(_SK_SEG.match(x) and ".." not in x for x in parts)
+
+_SK_REPO = re.compile(r"^([A-Za-z0-9][A-Za-z0-9-]{0,38})/([A-Za-z0-9._-]{1,100})$")
+_SK_SHA = re.compile(r"^[0-9a-f]{40}$")
+_SK_SEG = re.compile(r"^[A-Za-z0-9_-][A-Za-z0-9._-]*$")
+
+def _sk_paths(cat):
+    return {c.get("path") for c in (cat if isinstance(cat, list) else []) if isinstance(c, dict) and isinstance(c.get("path"), str)}
+
+def skill_sources(cfg):
+    out, seen = [], set()
+    for s in (cfg.get("sources") if isinstance(cfg.get("sources"), list) else []):
+        if not isinstance(s, dict): continue
+        repo, commit = str(s.get("repo", "")), str(s.get("approvedCommit", ""))
+        m = _SK_REPO.match(repo)
+        if not m or not _SK_SHA.match(commit) or repo.lower() in seen: continue
+        seen.add(repo.lower())
+        out.append({"repo": repo, "owner": m.group(1), "name": m.group(2), "commit": commit, "paths": _sk_paths(s.get("catalog"))})
+    if not out:
+        repo, commit = str(cfg.get("repo", "")), str(cfg.get("approvedCommit", ""))
+        m = _SK_REPO.match(repo)
+        if m and _SK_SHA.match(commit):
+            out.append({"repo": repo, "owner": m.group(1), "name": m.group(2), "commit": commit, "paths": _sk_paths(cfg.get("catalog"))})
+    return out
+
+def skill_assigned(cfg, name, sources):
+    """-> ([(source, path)], skipped)"""
+    by = {s["repo"].lower(): s for s in sources}
+    got, skipped, seen = [], [], set()
+    multi = isinstance(cfg.get("sources"), list) and bool(cfg.get("sources")) and isinstance(cfg.get("assign"), dict)
+    if multi:
+        raw = cfg["assign"].get(name) if isinstance(cfg["assign"].get(name), list) else []
+        pairs = []
+        for x in raw:
+            if isinstance(x, str) and "::" in x: pairs.append(tuple(x.split("::", 1)))
+            else: skipped.append(x)
+    else:
+        asg = cfg.get("assignments") if isinstance(cfg.get("assignments"), dict) else {}
+        raw = asg.get(name) if isinstance(asg.get(name), list) else []
+        legacy = sources[0]["repo"] if sources else ""
+        pairs = [(legacy, x) for x in raw if isinstance(x, str)]
+        skipped += [x for x in raw if not isinstance(x, str)]
+    for repo, path in pairs:
+        s = by.get(str(repo).lower())
+        if not s or not _sk_vp(path) or (s["paths"] and path not in s["paths"]):
+            skipped.append(f"{repo}::{path}"); continue
+        key = f"{s['repo']}::{path}"
+        if key in seen: continue
+        seen.add(key); got.append((s, path))
+    return got, skipped
+
+def manifest_ids(man):
+    sk = man.get("skills") if isinstance(man.get("skills"), dict) else {}
+    out = {}
+    for k, v in sk.items():
+        if not isinstance(v, dict): continue
+        if "::" in k: out[k] = v
+        else: out[f"{man.get('repo', '')}::{k}"] = dict(v, repo=str(man.get("repo", "")), commit=str(man.get("commit", "")), path=k)
+    return out
+
+def skill_wanted(cfg, name):
+    sources = skill_sources(cfg)
+    got, skipped = skill_assigned(cfg, name, sources)
+    return sources, {f"{s['repo']}::{p}": s["commit"] for s, p in got}, skipped
+
+def skill_notice_text(cfg, name, man, cmd):
+    sources, wanted, _ = skill_wanted(cfg, name)
+    inst = {k: str(v.get("commit", "")) for k, v in manifest_ids(man).items()}
+    if not sources or (not wanted and not inst) or wanted == inst: return ""
+    vers = ", ".join(f"{s['repo']}@{s['commit'][:7]}" for s in sources)
+    return (f"[SKILL] Ada versi/penugasan skill baru dari Kyra ({vers}; ditugaskan: "
+            f"{', '.join(k.split('::', 1)[1] for k in sorted(wanted)) or '-'}). Jalankan: {cmd} skills sync")
+
+def skill_status_fields(man, cfg=None):
+    ids = manifest_ids(man)
+    if not ids and not man: return {}
+    commits = {}
+    for v in ids.values():
+        if v.get("repo"): commits[str(v["repo"])] = str(v.get("commit", ""))
+    legacy = str((cfg or {}).get("repo", "")) or str(man.get("repo", ""))
+    lc = commits.get(legacy) or (next(iter(commits.values())) if commits else str(man.get("commit", "")))
+    return {"skillIds": sorted(ids), "skillsCommits": commits, "skillsCommit": lc,
+            "skills": sorted({str(v.get("path", k.split("::", 1)[-1])) for k, v in ids.items()})}
+
+def skill_sync(cfg, name, gh, gh_api, gh_raw, skills_dir, manifest_path, local_owners, limits, die, log=print):
+    max_files, max_file, max_total, marker = limits
+    sources, _, skipped = skill_wanted(cfg, name)
+    got, _ = skill_assigned(cfg, name, sources)
+    try: prev = json.load(open(manifest_path, encoding="utf-8"))
+    except Exception: prev = {}
+    prev_ids = manifest_ids(prev if isinstance(prev, dict) else {})
+    if not sources:
+        log("belum ada versi skill yang disetujui Kyra; tidak ada yang dipasang"); return None
+    for s, _p in got:
+        if local_owners and s["owner"].lower() not in local_owners:
+            die(f"ERR: pemilik repo {s['owner']} tidak diizinkan oleh daftar pemilik lokal")
+    bases = {}
+    for s, p in got:
+        b = re.sub(r"[^a-z0-9-]+", "-", p.split("/")[-1].lower()).strip("-")[:40] or "skill"
+        bases.setdefault(b, set()).add(s["repo"].lower())
+    os.makedirs(skills_dir, exist_ok=True)
+    staging = tempfile.mkdtemp(prefix=".musetalk-staging-", dir=skills_dir)
+    installed, taken, removed, backed = {}, set(), [], []
+    try:
+        trees = {}
+        for s, path in got:
+            if s["repo"] not in trees:
+                t = json.loads(gh(f"{gh_api}/repos/{s['owner']}/{s['name']}/git/trees/{s['commit']}?recursive=1", 8 << 20))
+                trees[s["repo"]] = t.get("tree", []) if isinstance(t, dict) else []
+            entries = trees[s["repo"]]
+            files = [e for e in entries if isinstance(e, dict) and e.get("type") == "blob" and str(e.get("path", "")).startswith(path + "/")]
+            if not any(e.get("path") == path + "/SKILL.md" for e in files):
+                log(f"lewati {s['repo']}::{path}: tidak ada SKILL.md di {s['commit'][:7]}"); continue
+            picked, total = [], 0
+            for e in files:
+                rel = e["path"][len(path) + 1:]
+                if e.get("mode") == "120000" or not _sk_vp(rel, 6) or int(e.get("size", 0)) > max_file:
+                    log(f"lewati berkas {e['path']}"); continue
+                total += int(e.get("size", 0)); picked.append((rel, e["path"]))
+            if len(picked) > max_files or total > max_total: die(f"ERR: skill {path} terlalu besar (maks {max_files} berkas)")
+            b = re.sub(r"[^a-z0-9-]+", "-", path.split("/")[-1].lower()).strip("-")[:40] or "skill"
+            d = f"musetalk-{b}" if len(bases.get(b, ())) <= 1 else f"musetalk-{s['owner'].lower()}-{b}"
+            if d in taken: d += "-" + hashlib.sha1(f"{s['repo']}::{path}".encode()).hexdigest()[:6]
+            taken.add(d); sd = os.path.join(staging, d)
+            for rel, full in picked:
+                data = gh(f"{gh_raw}/{s['owner']}/{s['name']}/{s['commit']}/" + "/".join(urllib.parse.quote(x) for x in full.split("/")), max_file)
+                dest = os.path.join(sd, *rel.split("/"))
+                if not os.path.abspath(dest).startswith(sd + os.sep): die("ERR: jalur berkas skill tidak aman")
+                os.makedirs(os.path.dirname(dest), exist_ok=True)
+                with open(dest, "wb") as fh: fh.write(data)
+                os.chmod(dest, 0o644)  # data saja, tidak pernah dijalankan
+            with open(os.path.join(sd, marker), "w", encoding="utf-8") as fh:
+                json.dump({"repo": s["repo"], "commit": s["commit"], "path": path, "files": [r for r, _ in picked]}, fh)
+            installed[f"{s['repo']}::{path}"] = {"dir": d, "files": len(picked), "repo": s["repo"], "commit": s["commit"], "path": path}
+        # Check every target before touching anything.
+        for info in installed.values():
+            dest = os.path.join(skills_dir, info["dir"])
+            if os.path.islink(dest): die(f"ERR: {dest} adalah symlink; tidak ditimpa")
+            if os.path.lexists(dest) and not os.path.exists(os.path.join(dest, marker)) and \
+               not (os.path.isdir(dest) and os.path.exists(os.path.join(dest, "SKILL.md"))):
+                die(f"ERR: {dest} sudah ada dan bukan skill; tidak ditimpa")
+        backup_root = os.path.join(os.path.dirname(os.path.abspath(manifest_path)), "skill-backups")
+        for info in installed.values():
+            dest = os.path.join(skills_dir, info["dir"])
+            if os.path.lexists(dest):
+                if os.path.exists(os.path.join(dest, marker)): shutil.rmtree(dest)
+                else:  # unmanaged copy of the same skill: keep a backup, never delete it
+                    os.makedirs(backup_root, exist_ok=True)
+                    bk = os.path.join(backup_root, f"{info['dir']}-{int(time.time())}")
+                    shutil.move(dest, bk); backed.append(bk)
+            os.rename(os.path.join(staging, info["dir"]), dest)
+        keep = {i["dir"] for i in installed.values()}
+        for k, info in prev_ids.items():
+            d = str(info.get("dir", "")); old = os.path.join(skills_dir, d)
+            if k not in installed and d not in keep and d.startswith("musetalk-") and os.path.isdir(old) \
+               and not os.path.islink(old) and os.path.exists(os.path.join(old, marker)):
+                shutil.rmtree(old); removed.append(k)
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
+    used = {}
+    for i in installed.values(): used[i["repo"]] = i["commit"]
+    legacy = str(cfg.get("repo", ""))
+    man = {"version": 2, "syncedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "sources": used,
+           "repo": legacy if legacy in used else (next(iter(used)) if used else legacy),
+           "commit": used.get(legacy) or (next(iter(used.values())) if used else str(cfg.get("approvedCommit", ""))),
+           "skills": installed}
+    with open(manifest_path, "w", encoding="utf-8") as fh: json.dump(man, fh)
+    log("skill tersinkron: " + (", ".join(f"{k.split('::', 1)[1]} ({i['repo']}@{i['commit'][:7]}) -> {i['dir']}" for k, i in installed.items()) or "tidak ada skill ditugaskan"))
+    if removed: log("dihapus: " + ", ".join(removed))
+    if backed: log("salinan lama tanpa penanda dipindah ke cadangan: " + ", ".join(backed))
+    if skipped: log("diabaikan (repo belum disetujui / jalur tidak ada): " + ", ".join(map(str, skipped)))
+    return man
+# ---- end multi-repo skills core ----
+
 def skill_notice(doc):
-    # v4: beri tahu bila versi/penugasan skill di ruangan beda dari yang terpasang.
+    # v4.7: beri tahu bila versi/penugasan skill (semua repo) beda dari yang terpasang.
     cfg = doc.get("skills") if isinstance(doc.get("skills"), dict) else {}
-    commit = str(cfg.get("approvedCommit", ""))
-    assignments = cfg.get("assignments") if isinstance(cfg.get("assignments"), dict) else {}
-    seg = re.compile(r"^[A-Za-z0-9_-][A-Za-z0-9._-]*$")
-    assigned = sorted(p for p in (assignments.get(name) or []) if isinstance(p, str)
-                      and 1 <= len(p.split("/")) <= 3 and all(seg.match(x) and ".." not in x for x in p.split("/")))
-    man = load_manifest()
-    installed = sorted((man.get("skills") or {}).keys()) if isinstance(man.get("skills"), dict) else []
-    if not commit or (not assigned and not installed):
-        return ""
-    if assigned == installed and (man.get("commit") == commit or not assigned):
-        return ""
-    return (f"[SKILL] Ada versi/penugasan skill baru dari Kyra (versi {commit[:7]}, "
-            f"ditugaskan: {', '.join(assigned) or '-'}). Jalankan: bridge-v4.sh skills sync")
+    return skill_notice_text(cfg, name, load_manifest(), "bridge-v4.sh")
 
 try:
     with open(path("raw.json"), encoding="utf-8") as handle:
@@ -623,10 +875,7 @@ elif cmd == "status":
     status = dict(previous)  # simpan field yang tidak dikenal
     status["lastCheck"] = now
     status["client"] = "bridge-v4"
-    man = load_manifest()
-    if man:
-        status["skillsCommit"] = str(man.get("commit", ""))
-        status["skills"] = sorted((man.get("skills") or {}).keys()) if isinstance(man.get("skills"), dict) else []
+    status.update(skill_status_fields(load_manifest(), doc.get("skills") if isinstance(doc.get("skills"), dict) else {}))
     quota = os.environ.get("STATUS_QUOTA", "")
     if quota:
         pct = float(quota)

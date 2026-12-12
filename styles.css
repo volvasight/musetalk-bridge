@@ -893,3 +893,10 @@ select.login-input option { background: var(--surface-2); color: var(--text); }
 :is([data-theme="light"],[data-theme="krem"]) .task-open-chip { background: rgba(0, 0, 0, 0.08); }
 
 .skill-toggle-all { font-weight: 700; border-style: dashed; }
+.skill-sources { display: flex; flex-direction: column; gap: 6px; margin: 6px 0 4px; }
+.skill-source-row { display: flex; align-items: center; gap: 8px; justify-content: space-between; padding: 6px 8px 6px 10px; border-radius: 12px; background: var(--surface-1); }
+.skill-source-label { min-width: 0; font-size: 13px; color: var(--text-2); overflow-wrap: anywhere; }
+.skill-source-remove { flex: none; }
+.skill-group { display: flex; flex-direction: column; gap: 8px; margin-bottom: 10px; }
+.skill-group-label { margin: 8px 0 0; overflow-wrap: anywhere; }
+.skill-group-preview .skill-card { opacity: .85; }

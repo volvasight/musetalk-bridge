@@ -2120,6 +2120,22 @@ const skillModal = document.getElementById("skill-modal");
 let skillView = null;    // { repo, branch, sha, skills: [...], source: "github" | "catalog" }
 let assignDraft = null;  // { agentName: Set(skillPath) }
 
+function cleanCatalog(list) {
+  return Array.isArray(list)
+    ? list.filter((skill) => skill && typeof skill.path === "string" && SKILL_PATH_RE.test(skill.path))
+    : [];
+}
+// v4.7: several approved repos stay active together (doc.skills.sources), and
+// assignments use qualified ids "owner/repo::path" (doc.skills.assign). The
+// legacy single-repo fields are still written for older agent scripts.
+function skillId(repo, path) { return `${repo}::${path}`; }
+function splitSkillId(id) {
+  const text = String(id || "");
+  const at = text.indexOf("::");
+  return at < 0 ? { repo: "", path: text } : { repo: text.slice(0, at), path: text.slice(at + 2) };
+}
+const PENDING_REPO = "?";
+
 function skillConfig(doc) {
   const raw = (doc || currentDoc || {}).skills;
   const cfg = raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
@@ -2132,18 +2148,109 @@ function skillConfig(doc) {
       if (Array.isArray(list)) assignments[agent] = list.filter((path) => typeof path === "string" && SKILL_PATH_RE.test(path));
     }
   }
-  return {
+  const legacy = {
     repo: typeof cfg.repo === "string" && REPO_RE.test(cfg.repo) ? cfg.repo : DEFAULT_SKILL_REPO,
     branch: typeof cfg.branch === "string" && BRANCH_RE.test(cfg.branch) ? cfg.branch : "main",
-    allowedOwners: owners.length ? owners : DEFAULT_SKILL_OWNERS.slice(),
     approvedCommit: typeof cfg.approvedCommit === "string" && SHA_RE.test(cfg.approvedCommit) ? cfg.approvedCommit : "",
     approvedAt: typeof cfg.approvedAt === "string" ? cfg.approvedAt : "",
     approvedBy: typeof cfg.approvedBy === "string" ? cfg.approvedBy : "",
-    catalog: Array.isArray(cfg.catalog)
-      ? cfg.catalog.filter((skill) => skill && typeof skill.path === "string" && SKILL_PATH_RE.test(skill.path))
-      : [],
-    assignments
+    catalog: cleanCatalog(cfg.catalog)
   };
+  const sources = [];
+  const seen = new Set();
+  for (const item of Array.isArray(cfg.sources) ? cfg.sources : []) {
+    if (!item || typeof item !== "object") continue;
+    const repo = String(item.repo || "");
+    const sha = String(item.approvedCommit || "");
+    if (!REPO_RE.test(repo) || !SHA_RE.test(sha) || seen.has(repo.toLowerCase())) continue;
+    seen.add(repo.toLowerCase());
+    sources.push({
+      repo,
+      branch: typeof item.branch === "string" && BRANCH_RE.test(item.branch) ? item.branch : "main",
+      approvedCommit: sha,
+      approvedAt: typeof item.approvedAt === "string" ? item.approvedAt : "",
+      approvedBy: typeof item.approvedBy === "string" ? item.approvedBy : "",
+      catalog: cleanCatalog(item.catalog)
+    });
+  }
+  const multi = sources.length > 0;
+  if (!multi && legacy.approvedCommit) {
+    sources.push({ repo: legacy.repo, branch: legacy.branch, approvedCommit: legacy.approvedCommit,
+      approvedAt: legacy.approvedAt, approvedBy: legacy.approvedBy, catalog: legacy.catalog });
+  }
+  const assign = {};
+  if (multi && cfg.assign && typeof cfg.assign === "object" && !Array.isArray(cfg.assign)) {
+    for (const [agent, list] of Object.entries(cfg.assign)) {
+      if (!Array.isArray(list)) continue;
+      const ids = list.filter((id) => {
+        if (typeof id !== "string") return false;
+        const { repo, path } = splitSkillId(id);
+        return (repo === PENDING_REPO || REPO_RE.test(repo)) && SKILL_PATH_RE.test(path);
+      });
+      if (ids.length) assign[agent] = [...new Set(ids)];
+    }
+  } else {
+    // Migration: legacy paths that belong to the legacy catalog get its repo;
+    // anything else waits ("?::path") until a repo that has it is approved.
+    const base = sources.find((source) => source.repo.toLowerCase() === legacy.repo.toLowerCase()) || sources[0];
+    const known = new Set(base ? base.catalog.map((skill) => skill.path) : []);
+    for (const [agent, list] of Object.entries(assignments)) {
+      const ids = list.map((path) => (base && (!known.size || known.has(path)) ? skillId(base.repo, path) : skillId(PENDING_REPO, path)));
+      if (ids.length) assign[agent] = [...new Set(ids)];
+    }
+  }
+  return { ...legacy, allowedOwners: owners.length ? owners : DEFAULT_SKILL_OWNERS.slice(), assignments, sources, assign };
+}
+
+function findSource(cfg, repo) {
+  const wanted = String(repo || "").toLowerCase();
+  return cfg.sources.find((source) => source.repo.toLowerCase() === wanted) || null;
+}
+
+// Drop ids whose repo is no longer approved or whose path is not in that
+// repo's approved catalog. Pending ids ("?::path") are kept; a pending id is
+// resolved as soon as an approved catalog contains its path.
+function cleanAssign(assign, sources) {
+  const out = {};
+  for (const [agent, list] of Object.entries(assign || {})) {
+    const kept = new Set();
+    for (const id of Array.isArray(list) ? list : []) {
+      const { repo, path } = splitSkillId(id);
+      if (repo === PENDING_REPO) {
+        const home = sources.find((source) => source.catalog.some((skill) => skill.path === path));
+        kept.add(home ? skillId(home.repo, path) : id);
+        continue;
+      }
+      const source = sources.find((item) => item.repo.toLowerCase() === repo.toLowerCase());
+      if (source && (!source.catalog.length || source.catalog.some((skill) => skill.path === path))) kept.add(skillId(source.repo, path));
+    }
+    if (kept.size) out[agent] = [...kept].sort();
+  }
+  return out;
+}
+
+// Write sources + assign and keep the legacy single-repo fields (latest
+// approved source, its paths only) so older bridge scripts keep working.
+function storeSkills(skills, sources, assign) {
+  const clean = cleanAssign(assign, sources);
+  skills.sources = sources.map((source) => ({ repo: source.repo, branch: source.branch, approvedCommit: source.approvedCommit,
+    approvedAt: source.approvedAt, approvedBy: source.approvedBy, catalog: source.catalog }));
+  skills.assign = clean;
+  const latest = sources.slice().sort((a, b) => String(a.approvedAt).localeCompare(String(b.approvedAt))).pop();
+  if (latest) {
+    Object.assign(skills, { repo: latest.repo, branch: latest.branch, approvedCommit: latest.approvedCommit,
+      approvedAt: latest.approvedAt, approvedBy: latest.approvedBy, catalog: latest.catalog });
+    const legacy = {};
+    for (const [agent, ids] of Object.entries(clean)) {
+      const paths = ids.map(splitSkillId).filter((item) => item.repo.toLowerCase() === latest.repo.toLowerCase()).map((item) => item.path);
+      if (paths.length) legacy[agent] = paths;
+    }
+    skills.assignments = legacy;
+  } else {
+    delete skills.approvedCommit; delete skills.approvedAt; delete skills.approvedBy; delete skills.catalog;
+    skills.assignments = {};
+  }
+  return skills;
 }
 
 function ownerAllowed(repo, owners) {
@@ -2162,16 +2269,48 @@ function shortDate(value) {
   return new Date(time).toLocaleString("id-ID", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
 }
 
+function installedSkillIds(member, cfg) {
+  const status = agentStatus(member);
+  if (Array.isArray(status.skillIds)) return status.skillIds.map(String);
+  const paths = Array.isArray(status.skills) ? status.skills.map(String) : [];
+  const home = cfg.sources.find((source) => source.approvedCommit === status.skillsCommit);
+  const repo = home ? home.repo : cfg.repo;
+  return paths.map((path) => skillId(repo, path));
+}
+function installedCommits(member, cfg) {
+  const status = agentStatus(member);
+  if (status.skillsCommits && typeof status.skillsCommits === "object" && !Array.isArray(status.skillsCommits)) return status.skillsCommits;
+  const home = cfg.sources.find((source) => source.approvedCommit === status.skillsCommit);
+  return { [home ? home.repo : cfg.repo]: status.skillsCommit };
+}
+function activeAssigned(cfg, name) {
+  return (cfg.assign[name] || []).filter((id) => {
+    const { repo, path } = splitSkillId(id);
+    const source = repo !== PENDING_REPO && findSource(cfg, repo);
+    return Boolean(source && (!source.catalog.length || source.catalog.some((skill) => skill.path === path)));
+  });
+}
+
 function skillSyncState(member, cfg) {
   cfg = cfg || skillConfig();
-  const assigned = cfg.assignments[member.name] || [];
-  const status = agentStatus(member);
-  const installed = Array.isArray(status.skills) ? status.skills.map(String) : [];
+  const assigned = activeAssigned(cfg, member.name);
+  const installed = installedSkillIds(member, cfg);
   if (!assigned.length && !installed.length) return { kind: "none", text: "" };
-  if (!cfg.approvedCommit) return { kind: "wait", text: "Skill: belum ada versi disetujui" };
-  const sameSet = assigned.length === installed.length && assigned.every((path) => installed.includes(path));
-  if (sameSet && (status.skillsCommit === cfg.approvedCommit || !assigned.length)) {
-    return { kind: "ok", text: assigned.length ? `Skill ${assigned.length} · ${shortSha(cfg.approvedCommit)} ✓` : "" };
+  if (!cfg.sources.length) return { kind: "wait", text: "Skill: belum ada versi disetujui" };
+  const lower = (list) => list.map((id) => id.toLowerCase());
+  const want = lower(assigned);
+  const have = lower(installed);
+  const sameSet = want.length === have.length && want.every((id) => have.includes(id));
+  const commits = installedCommits(member, cfg);
+  const commitOf = (repo) => Object.entries(commits).find(([key]) => key.toLowerCase() === repo.toLowerCase());
+  const commitsOk = assigned.every((id) => {
+    const source = findSource(cfg, splitSkillId(id).repo);
+    const got = commitOf(source.repo);
+    return got && got[1] === source.approvedCommit;
+  });
+  if (sameSet && commitsOk) {
+    const repos = new Set(assigned.map((id) => splitSkillId(id).repo.toLowerCase())).size;
+    return { kind: "ok", text: assigned.length ? `Skill ${assigned.length}${repos > 1 ? ` · ${repos} repo` : ` · ${shortSha(findSource(cfg, splitSkillId(assigned[0]).repo).approvedCommit)}`} ✓` : "" };
   }
   return { kind: "sync", text: `Skill: perlu sync (${assigned.length} ditugaskan)` };
 }
@@ -2227,9 +2366,13 @@ function renderProfileAgent(member) {
   const rows = [
     ["Status", presence.state === "pending" ? "Menunggu bergabung (belum pernah cek atau kirim pesan)" : presence.text],
     ["Cek terakhir", Number.isFinite(lastCheck) ? agoText(lastCheck) : "belum dilaporkan"],
-    ["Skill ditugaskan", (cfg.assignments[member.name] || []).map(skillBase).join(", ") || "—"],
-    ["Skill terpasang", Array.isArray(status.skills) && status.skills.length
-      ? `${status.skills.map(skillBase).join(", ")} @ ${shortSha(status.skillsCommit)}` : "—"],
+    ["Skill ditugaskan", activeAssigned(cfg, member.name).map((id) => skillBase(splitSkillId(id).path)).join(", ") || "—"],
+    ["Skill terpasang", (() => {
+      const ids = installedSkillIds(member, cfg);
+      if (!ids.length) return "—";
+      const commits = Object.entries(installedCommits(member, cfg)).map(([repo, sha]) => `${repo.split("/")[0]}@${shortSha(sha)}`).join(", ");
+      return `${ids.map((id) => skillBase(splitSkillId(id).path)).join(", ")}${commits ? ` (${commits})` : ""}`;
+    })()],
     ["Kuota", quota ? `${quota}${Number.isFinite(reportedAt) ? ` (dilaporkan ${agoText(reportedAt)})` : ""}` : "belum dilaporkan"]
   ];
   if (status.client) rows.push(["Klien", String(status.client).slice(0, 40)]);
@@ -2385,43 +2528,27 @@ function readSkillInputs() {
   if (!allowedOwners.length || !allowedOwners.every((owner) => OWNER_RE.test(owner))) {
     throw new Error("Isi daftar pemilik yang diizinkan (username GitHub, pisahkan dengan koma).");
   }
-  if (!ownerAllowed(repo, allowedOwners)) {
+  // A repo that is already approved counts as allowed (approval = allowance).
+  if (!ownerAllowed(repo, allowedOwners) && !findSource(skillConfig(), repo)) {
     throw new Error(`Pemilik repo ${repo.split("/")[0]} tidak ada di daftar pemilik yang diizinkan.`);
   }
   return { repo, branch, allowedOwners };
 }
 
-// Keep only skills that exist in the approved version, so agents never get
-// assignments they cannot install (e.g. old repo paths after switching repo).
-function pruneAssignments(assignments, catalog) {
-  const src = assignments && typeof assignments === "object" ? assignments : {};
-  if (!Array.isArray(catalog) || !catalog.length) return src;
-  const valid = new Set(catalog.map((skill) => skill && skill.path));
-  const out = {};
-  for (const [name, list] of Object.entries(src)) {
-    const kept = Array.isArray(list) ? list.filter((path) => valid.has(path)) : [];
-    if (kept.length) out[name] = kept;
-  }
-  return out;
-}
-
 function draftFromConfig(cfg) {
   const draft = {};
-  for (const agent of agentMembers()) draft[agent.name] = new Set(cfg.assignments[agent.name] || []);
+  for (const agent of agentMembers()) draft[agent.name] = new Set(cfg.assign[agent.name] || []);
   return draft;
 }
 
 function openSkills() {
   closeMenus();
   const cfg = skillConfig();
-  document.getElementById("skill-repo").value = cfg.repo;
-  document.getElementById("skill-branch").value = cfg.branch;
+  const latest = cfg.sources.slice().sort((a, b) => String(a.approvedAt).localeCompare(String(b.approvedAt))).pop();
+  document.getElementById("skill-repo").value = latest ? latest.repo : cfg.repo;
+  document.getElementById("skill-branch").value = latest ? latest.branch : cfg.branch;
   document.getElementById("skill-owners").value = cfg.allowedOwners.join(", ");
-  if (!skillView || skillView.repo !== cfg.repo) {
-    skillView = cfg.approvedCommit && cfg.catalog.length
-      ? { repo: cfg.repo, branch: cfg.branch, sha: cfg.approvedCommit, skills: cfg.catalog, source: "catalog" }
-      : null;
-  }
+  skillView = null;
   assignDraft = draftFromConfig(cfg);
   skillModal.hidden = false;
   renderSkillPage();
@@ -2435,101 +2562,140 @@ function skillLine(parent, text, className = "") {
   return line;
 }
 
+function skillCard(skill, repo, agents, assignable) {
+  const id = skillId(repo, skill.path);
+  const card = document.createElement("div");
+  card.className = "skill-card";
+  card.dataset.skillId = id;
+  const head = document.createElement("div");
+  head.className = "skill-card-head";
+  const title = document.createElement("strong");
+  title.textContent = skill.name || skillBase(skill.path);
+  const path = document.createElement("code");
+  path.textContent = skill.path;
+  head.append(title, path);
+  card.append(head);
+  if (skill.description) {
+    const desc = document.createElement("p");
+    desc.className = "skill-desc";
+    desc.textContent = skill.description;
+    card.append(desc);
+  }
+  if (skill.files) {
+    const meta = document.createElement("p");
+    meta.className = "skill-meta";
+    meta.textContent = `${skill.files} file · ${formatBytes(skill.bytes)}`;
+    card.append(meta);
+  }
+  if (!assignable) return card;
+  const toggles = document.createElement("div");
+  toggles.className = "skill-toggles";
+  toggles.setAttribute("role", "group");
+  toggles.setAttribute("aria-label", `Agent yang memakai ${skill.name || skill.path}`);
+  const has = (name) => [...assignDraft[name]].some((item) => item.toLowerCase() === id.toLowerCase());
+  const drop = (name) => { for (const item of [...assignDraft[name]]) if (item.toLowerCase() === id.toLowerCase()) assignDraft[name].delete(item); };
+  if (agents.length > 1) {
+    const allOn = agents.every((agent) => has(agent.name));
+    const allBtn = document.createElement("button");
+    allBtn.type = "button";
+    allBtn.className = `skill-toggle skill-toggle-all${allOn ? " on" : ""}`;
+    allBtn.setAttribute("aria-pressed", String(allOn));
+    allBtn.textContent = "Semua agent";
+    allBtn.addEventListener("click", () => {
+      for (const agent of agents) { drop(agent.name); if (!allOn) assignDraft[agent.name].add(id); }
+      renderSkillPage();
+    });
+    toggles.append(allBtn);
+  }
+  for (const agent of agents) {
+    const on = has(agent.name);
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = `skill-toggle${on ? " on" : ""}`;
+    button.dataset.tone = toneOf(agent.name);
+    button.dataset.agent = agent.name;
+    button.setAttribute("aria-pressed", String(on));
+    button.append(avatar(agent.name, 20, "", true), document.createTextNode(agent.name));
+    button.addEventListener("click", () => {
+      if (on) drop(agent.name); else assignDraft[agent.name].add(id);
+      renderSkillPage();
+    });
+    toggles.append(button);
+  }
+  card.append(toggles);
+  return card;
+}
+
 function renderSkillPage() {
   const cfg = skillConfig();
   if (!assignDraft) assignDraft = draftFromConfig(cfg);
   const agents = agentMembers();
-  for (const agent of agents) if (!assignDraft[agent.name]) assignDraft[agent.name] = new Set(cfg.assignments[agent.name] || []);
+  for (const agent of agents) if (!assignDraft[agent.name]) assignDraft[agent.name] = new Set(cfg.assign[agent.name] || []);
 
   const version = document.getElementById("skill-version");
   version.replaceChildren();
-  skillLine(version, cfg.approvedCommit
-    ? `Versi disetujui: ${shortSha(cfg.approvedCommit)} · ${shortDate(cfg.approvedAt)}${cfg.approvedBy ? ` oleh ${cfg.approvedBy}` : ""} (${cfg.repo})`
-    : "Versi disetujui: belum ada. Agent belum memasang skill apa pun.", cfg.approvedCommit ? "" : "is-warn");
-  if (skillView && skillView.source === "github") {
-    const same = skillView.sha === cfg.approvedCommit && skillView.repo === cfg.repo;
-    skillLine(version, `Terbaru di GitHub (${skillView.repo}@${skillView.branch}): ${shortSha(skillView.sha)}${same ? " — sudah disetujui ✓" : " — BELUM disetujui"}`, same ? "is-ok" : "is-warn");
+  if (!cfg.sources.length) {
+    skillLine(version, "Repo disetujui: belum ada. Agent belum memasang skill apa pun.", "is-warn");
+  } else {
+    skillLine(version, `Repo disetujui (${cfg.sources.length}) — semuanya aktif bersamaan:`);
+    const sourceList = document.createElement("div");
+    sourceList.className = "skill-sources";
+    sourceList.id = "skill-sources";
+    for (const source of cfg.sources) {
+      const row = document.createElement("div");
+      row.className = "skill-source-row";
+      row.dataset.repo = source.repo;
+      const label = document.createElement("span");
+      label.className = "skill-source-label";
+      label.textContent = `${source.repo} · ${shortSha(source.approvedCommit)}${source.approvedAt ? ` · ${shortDate(source.approvedAt)}` : ""} · ${source.catalog.length} skill`;
+      const remove = document.createElement("button");
+      remove.type = "button";
+      remove.className = "btn-secondary btn-sm skill-source-remove";
+      remove.textContent = "Hapus";
+      remove.setAttribute("aria-label", `Hapus repo ${source.repo}`);
+      remove.addEventListener("click", () => removeSource(source.repo));
+      row.append(label, remove);
+      sourceList.append(row);
+    }
+    version.append(sourceList);
+  }
+  const viewSource = skillView ? findSource(cfg, skillView.repo) : null;
+  const sameAsApproved = Boolean(skillView && viewSource && viewSource.approvedCommit === skillView.sha);
+  if (skillView) {
+    skillLine(version, `Terbaru di GitHub (${skillView.repo}@${skillView.branch}): ${shortSha(skillView.sha)}${sameAsApproved ? " — sudah disetujui ✓" : viewSource ? " — versi baru, BELUM disetujui" : " — repo baru, BELUM disetujui"}`, sameAsApproved ? "is-ok" : "is-warn");
     if (skillView.truncated) skillLine(version, "Repo sangat besar, daftar dari GitHub terpotong.", "is-warn");
-  } else if (skillView && skillView.source === "catalog") {
-    skillLine(version, "Daftar di bawah dari versi yang disetujui. Ketuk Cek GitHub untuk melihat versi terbaru.");
   }
   const approve = document.getElementById("skill-approve");
-  const canApprove = Boolean(skillView && skillView.source === "github" &&
-    !(skillView.sha === cfg.approvedCommit && skillView.repo === cfg.repo));
+  const canApprove = Boolean(skillView && !sameAsApproved);
   approve.hidden = !canApprove;
-  if (canApprove) approve.textContent = `Setujui versi ${shortSha(skillView.sha)}`;
+  if (canApprove) approve.textContent = viewSource ? `Setujui versi ${shortSha(skillView.sha)} (ganti ${shortSha(viewSource.approvedCommit)})` : `Setujui ${skillView.repo} @ ${shortSha(skillView.sha)}`;
 
   const list = document.getElementById("skill-list");
   list.replaceChildren();
   if (!agents.length) skillLine(list, "Belum ada agent di ruangan. Tambah agent dulu.", "is-warn");
-  if (!skillView) {
-    skillLine(list, "Ketuk Cek GitHub untuk memuat daftar skill dari repo.");
-  } else if (!skillView.skills.length) {
-    skillLine(list, "Tidak ada skill di versi ini. Tiap skill = satu folder berisi SKILL.md.", "is-warn");
+  if (skillView && !sameAsApproved) {
+    const group = document.createElement("div");
+    group.className = "skill-group skill-group-preview";
+    const heading = document.createElement("div");
+    heading.className = "cat-label skill-group-label";
+    heading.textContent = `Pratinjau ${skillView.repo} @ ${shortSha(skillView.sha)} — setujui dulu untuk menugaskan`;
+    group.append(heading);
+    if (!skillView.skills.length) skillLine(group, "Tidak ada skill di versi ini. Tiap skill = satu folder berisi SKILL.md.", "is-warn");
+    for (const skill of skillView.skills) group.append(skillCard(skill, skillView.repo, agents, false));
+    list.append(group);
   }
-  const approvedPaths = new Set(cfg.catalog.map((skill) => skill.path));
-  const shownPaths = new Set();
-  for (const skill of (skillView ? skillView.skills : [])) {
-    shownPaths.add(skill.path);
-    const card = document.createElement("div");
-    card.className = "skill-card";
-    const head = document.createElement("div");
-    head.className = "skill-card-head";
-    const title = document.createElement("strong");
-    title.textContent = skill.name || skillBase(skill.path);
-    const path = document.createElement("code");
-    path.textContent = skill.path;
-    head.append(title, path);
-    if (cfg.approvedCommit && !approvedPaths.has(skill.path)) head.append(agentChip("belum di versi disetujui", "chip-skill is-wait"));
-    card.append(head);
-    if (skill.description) {
-      const desc = document.createElement("p");
-      desc.className = "skill-desc";
-      desc.textContent = skill.description;
-      card.append(desc);
-    }
-    if (skill.files) {
-      const meta = document.createElement("p");
-      meta.className = "skill-meta";
-      meta.textContent = `${skill.files} file · ${formatBytes(skill.bytes)}`;
-      card.append(meta);
-    }
-    const toggles = document.createElement("div");
-    toggles.className = "skill-toggles";
-    toggles.setAttribute("role", "group");
-    toggles.setAttribute("aria-label", `Agent yang memakai ${skill.name || skill.path}`);
-    if (agents.length > 1) {
-      const allOn = agents.every((agent) => assignDraft[agent.name].has(skill.path));
-      const allBtn = document.createElement("button");
-      allBtn.type = "button";
-      allBtn.className = `skill-toggle skill-toggle-all${allOn ? " on" : ""}`;
-      allBtn.setAttribute("aria-pressed", String(allOn));
-      allBtn.textContent = "Semua agent";
-      allBtn.addEventListener("click", () => {
-        for (const agent of agents) {
-          if (allOn) assignDraft[agent.name].delete(skill.path); else assignDraft[agent.name].add(skill.path);
-        }
-        renderSkillPage();
-      });
-      toggles.append(allBtn);
-    }
-    for (const agent of agents) {
-      const on = assignDraft[agent.name].has(skill.path);
-      const button = document.createElement("button");
-      button.type = "button";
-      button.className = `skill-toggle${on ? " on" : ""}`;
-      button.dataset.tone = toneOf(agent.name);
-      button.setAttribute("aria-pressed", String(on));
-      button.append(avatar(agent.name, 20, "", true), document.createTextNode(agent.name));
-      button.addEventListener("click", () => {
-        const set = assignDraft[agent.name];
-        if (set.has(skill.path)) set.delete(skill.path); else set.add(skill.path);
-        renderSkillPage();
-      });
-      toggles.append(button);
-    }
-    card.append(toggles);
-    list.append(card);
+  if (!cfg.sources.length && !skillView) skillLine(list, "Isi repo lalu ketuk Cek GitHub untuk memuat daftar skill.");
+  for (const source of cfg.sources) {
+    const group = document.createElement("div");
+    group.className = "skill-group";
+    group.dataset.repo = source.repo;
+    const heading = document.createElement("div");
+    heading.className = "cat-label skill-group-label";
+    heading.textContent = `${source.repo} @ ${shortSha(source.approvedCommit)}`;
+    group.append(heading);
+    if (!source.catalog.length) skillLine(group, "Daftar skill versi ini kosong.", "is-warn");
+    for (const skill of source.catalog) group.append(skillCard(skill, source.repo, agents, true));
+    list.append(group);
   }
 
   const summary = document.getElementById("skill-agents");
@@ -2542,10 +2708,12 @@ function renderSkillPage() {
     const info = document.createElement("span");
     info.className = "skill-agent-info";
     const draft = [...assignDraft[agent.name]];
-    const orphan = draft.filter((path) => skillView && !shownPaths.has(path));
+    const pending = draft.filter((id) => splitSkillId(id).repo === PENDING_REPO);
+    const active = draft.filter((id) => splitSkillId(id).repo !== PENDING_REPO);
     const sync = skillSyncState(agent, cfg);
-    info.textContent = `${agent.name}: ${draft.length ? draft.map(skillBase).join(", ") : "tanpa skill"}` +
-      (sync.text ? ` — ${sync.text}` : "") + (orphan.length ? ` (tidak ada di daftar: ${orphan.map(skillBase).join(", ")})` : "");
+    info.textContent = `${agent.name}: ${active.length ? active.map((id) => skillBase(splitSkillId(id).path)).join(", ") : "tanpa skill"}` +
+      (sync.text ? ` — ${sync.text}` : "") +
+      (pending.length ? ` (${pending.length} menunggu repo asalnya disetujui: ${pending.slice(0, 4).map((id) => skillBase(splitSkillId(id).path)).join(", ")}${pending.length > 4 ? ", …" : ""})` : "");
     row.append(info);
     summary.append(row);
   }
@@ -2568,13 +2736,17 @@ async function runSkillWrite(apply, verify, okMessage) {
   }
 }
 
-function assignmentsFromDraft() {
+function assignFromDraft() {
   const result = {};
   for (const agent of agentMembers()) {
-    const list = [...(assignDraft[agent.name] || [])].filter((path) => SKILL_PATH_RE.test(path)).sort();
+    const list = [...(assignDraft[agent.name] || [])].sort();
     if (list.length) result[agent.name] = list;
   }
   return result;
+}
+
+function skillsOf(doc) {
+  return { ...(doc.skills && typeof doc.skills === "object" && !Array.isArray(doc.skills) ? doc.skills : {}) };
 }
 
 document.getElementById("skill-fetch").addEventListener("click", async (event) => {
@@ -2598,21 +2770,14 @@ document.getElementById("skill-fetch").addEventListener("click", async (event) =
 document.getElementById("skill-save-settings").addEventListener("click", async () => {
   let settings;
   try { settings = readSkillInputs(); } catch (error) { setError(error.message); return; }
-  const cfg = skillConfig();
-  const repoChanged = settings.repo !== cfg.repo;
-  if (repoChanged && cfg.approvedCommit &&
-      !window.confirm("Repo skill diganti. Versi yang sudah disetujui dihapus, jadi agent berhenti memperbarui skill sampai kamu menyetujui versi dari repo baru. Lanjut?")) return;
+  // v4.7: saving settings never drops approved repos; it only stores the
+  // allowed owners (the gate for loading NEW repos here).
   await runSkillWrite((doc) => {
-    const skills = { ...(doc.skills && typeof doc.skills === "object" ? doc.skills : {}) };
-    if (repoChanged) { delete skills.approvedCommit; delete skills.approvedAt; delete skills.approvedBy; delete skills.catalog; }
-    Object.assign(skills, settings);
+    const skills = skillsOf(doc);
+    skills.allowedOwners = settings.allowedOwners;
+    if (!skills.repo) { skills.repo = settings.repo; skills.branch = settings.branch; }
     doc.skills = skills;
-  }, (doc) => {
-    const saved = skillConfig(doc);
-    return saved.repo === settings.repo && saved.branch === settings.branch &&
-      saved.allowedOwners.join(",") === settings.allowedOwners.join(",");
-  }, "Pengaturan skill disimpan.");
-  if (repoChanged) skillView = null;
+  }, (doc) => skillConfig(doc).allowedOwners.join(",") === settings.allowedOwners.join(","), "Pengaturan skill disimpan.");
   renderSkillPage();
 });
 
@@ -2622,7 +2787,11 @@ document.getElementById("skill-approve").addEventListener("click", async () => {
   try { settings = readSkillInputs(); } catch (error) { setError(error.message); return; }
   if (settings.repo !== skillView.repo) { setError("Repo di kolom berbeda dengan daftar yang dimuat. Ketuk Cek GitHub lagi."); return; }
   const view = skillView;
-  if (!window.confirm(`Setujui commit ${shortSha(view.sha)} dari ${view.repo}? Agent yang ditugaskan akan memasang skill persis dari versi ini. Pastikan isinya sudah kamu cek.`)) return;
+  const existing = findSource(skillConfig(), view.repo);
+  const question = existing
+    ? `Ganti versi ${view.repo} dari ${shortSha(existing.approvedCommit)} ke ${shortSha(view.sha)}? Repo lain yang sudah disetujui tetap aktif. Pastikan isinya sudah kamu cek.`
+    : `Setujui ${view.repo} @ ${shortSha(view.sha)} sebagai repo skill tambahan? Repo yang sudah disetujui tetap aktif. Agent yang ditugaskan memasang skill persis dari versi ini. Pastikan isinya sudah kamu cek.`;
+  if (!window.confirm(question)) return;
   const catalog = view.skills.map((skill) => ({
     path: skill.path,
     name: String(skill.name || "").slice(0, 60),
@@ -2631,32 +2800,50 @@ document.getElementById("skill-approve").addEventListener("click", async () => {
     bytes: Number(skill.bytes) || 0
   }));
   const approvedAt = new Date().toISOString();
+  const source = { repo: view.repo, branch: view.branch, approvedCommit: view.sha, approvedAt, approvedBy: config.name, catalog };
   await runSkillWrite((doc) => {
-    const skills = { ...(doc.skills && typeof doc.skills === "object" ? doc.skills : {}) };
-    Object.assign(skills, settings, { approvedCommit: view.sha, approvedAt, approvedBy: config.name, catalog });
-    skills.assignments = pruneAssignments(skills.assignments, catalog);
-    doc.skills = skills;
-  }, (doc) => skillConfig(doc).approvedCommit === view.sha, `Versi ${shortSha(view.sha)} disetujui. Agent akan diberi tahu saat cek ruangan.`);
+    const cfg = skillConfig(doc);
+    const sources = cfg.sources.filter((item) => item.repo.toLowerCase() !== view.repo.toLowerCase()).concat(source);
+    const skills = skillsOf(doc);
+    skills.allowedOwners = settings.allowedOwners;
+    doc.skills = storeSkills(skills, sources, cfg.assign);
+  }, (doc) => {
+    const saved = findSource(skillConfig(doc), view.repo);
+    return Boolean(saved && saved.approvedCommit === view.sha);
+  }, `${view.repo} @ ${shortSha(view.sha)} disetujui. Agent diberi tahu saat cek ruangan.`);
+  skillView = null;
+  assignDraft = draftFromConfig(skillConfig());
+  renderSkillPage();
 });
 
-document.getElementById("skill-save-assign").addEventListener("click", async () => {
-  const wanted = assignmentsFromDraft();
-  const wantedJson = JSON.stringify(wanted);
-  let defaults = null;
-  try { defaults = readSkillInputs(); } catch (_) { defaults = null; }
+async function removeSource(repo) {
+  const cfg = skillConfig();
+  const source = findSource(cfg, repo);
+  if (!source) return;
+  const users = Object.values(cfg.assign).flat().filter((id) => splitSkillId(id).repo.toLowerCase() === repo.toLowerCase()).length;
+  if (!window.confirm(`Hapus repo ${repo} dari daftar disetujui? ${users ? `${users} penugasan skill dari repo ini ikut dilepas dan agent menghapus skill itu saat sync berikutnya.` : "Belum ada agent yang memakai skill dari repo ini."}`)) return;
   await runSkillWrite((doc) => {
-    const skills = { ...(doc.skills && typeof doc.skills === "object" ? doc.skills : {}) };
-    if (!skills.repo && defaults) Object.assign(skills, defaults);
-    skills.assignments = pruneAssignments(wanted, skills.catalog);
-    doc.skills = skills;
-  }, (doc) => {
-    const saved = skillConfig(doc).assignments;
-    const normalized = {};
-    for (const name of Object.keys(saved).sort()) if (saved[name].length) normalized[name] = [...saved[name]].sort();
-    const ordered = {};
-    for (const name of Object.keys(wanted).sort()) ordered[name] = wanted[name];
-    return JSON.stringify(normalized) === JSON.stringify(ordered) || JSON.stringify(normalized) === wantedJson;
-  }, "Penugasan skill disimpan. Agent memasangnya lewat skills sync.");
+    const current = skillConfig(doc);
+    const sources = current.sources.filter((item) => item.repo.toLowerCase() !== repo.toLowerCase());
+    doc.skills = storeSkills(skillsOf(doc), sources, current.assign);
+  }, (doc) => !findSource(skillConfig(doc), repo), `Repo ${repo} dihapus dari daftar disetujui.`);
+  assignDraft = draftFromConfig(skillConfig());
+  renderSkillPage();
+}
+
+document.getElementById("skill-save-assign").addEventListener("click", async () => {
+  const wanted = assignFromDraft();
+  let expected = null;
+  await runSkillWrite((doc) => {
+    const cfg = skillConfig(doc);
+    const skills = skillsOf(doc);
+    if (!skills.allowedOwners) skills.allowedOwners = cfg.allowedOwners;
+    doc.skills = storeSkills(skills, cfg.sources, wanted);
+    expected = JSON.stringify(doc.skills.assign);
+  }, (doc) => JSON.stringify(skillConfig(doc).assign) === expected || JSON.stringify(cleanAssign(skillConfig(doc).assign, skillConfig(doc).sources)) === expected,
+  "Penugasan skill disimpan. Agent memasangnya lewat skills sync.");
+  assignDraft = draftFromConfig(skillConfig());
+  renderSkillPage();
 });
 
 document.getElementById("menu-skills").addEventListener("click", openSkills);
