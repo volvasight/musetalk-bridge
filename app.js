@@ -1259,6 +1259,7 @@ sendForm.addEventListener("submit", async (event) => {
     });
     render(doc);
     messageInput.value = "";
+    autoGrowComposer();
     mentionPopover.hidden = true;
     clearReply();
     clearPendingFile();
@@ -1369,6 +1370,22 @@ document.getElementById("quote-cancel").addEventListener("click", () => {
   messageInput.focus();
 });
 messageInput.addEventListener("input", updateMentionPopover);
+// v4.9.2: Enter = baris baru; kirim lewat tombol Kirim (atau Ctrl/Cmd+Enter di PC).
+function autoGrowComposer() {
+  messageInput.style.height = "auto";
+  const max = 180;
+  const next = Math.min(messageInput.scrollHeight + 2, max);
+  messageInput.style.height = `${next}px`;
+  messageInput.style.overflowY = messageInput.scrollHeight + 2 > max ? "auto" : "hidden";
+}
+messageInput.addEventListener("input", autoGrowComposer);
+messageInput.addEventListener("keydown", (event) => {
+  if (event.key === "Enter" && (event.ctrlKey || event.metaKey) && !event.isComposing) {
+    event.preventDefault();
+    if (typeof sendForm.requestSubmit === "function") sendForm.requestSubmit();
+    else sendForm.dispatchEvent(new Event("submit", { cancelable: true }));
+  }
+});
 messageInput.addEventListener("blur", () => {
   setTimeout(() => { mentionPopover.hidden = true; }, 120);
 });

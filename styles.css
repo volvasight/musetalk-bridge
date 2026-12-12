@@ -445,9 +445,10 @@ svg { flex-shrink: 0; }
 }
 .quote-bar-text { flex: 1; min-width: 0; font-size: 13px; color: var(--text-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .quote-cancel-btn { width: 32px; height: 32px; }
-.composer-bar { display: flex; align-items: center; gap: 10px; }
+.composer-bar { display: flex; align-items: flex-end; gap: 10px; }
 .composer-input {
-  flex: 1; min-width: 0; height: 54px; padding: 0 20px; border-radius: 27px;
+  flex: 1; min-width: 0; height: 54px; min-height: 54px; max-height: 180px; padding: 15px 20px; border-radius: 27px;
+  resize: none; overflow-y: hidden; line-height: 1.5; font-family: inherit; display: block;
   border: 1px solid transparent; outline: 0;
   background: var(--surface); box-shadow: var(--neu-inset);
   font-size: 16px; color: var(--text);
@@ -520,7 +521,7 @@ svg { flex-shrink: 0; }
   .muse-bubble, .owner-bubble { max-width: calc(100vw - 64px); }
   .owner-bubble { max-width: calc(100vw - 36px); }
   .composer-dock { padding-left: 10px; padding-right: 10px; }
-  .composer-input { height: 52px; padding: 0 16px; }
+  .composer-input { height: 52px; min-height: 52px; padding: 14px 16px; }
   .send-btn { width: 52px; height: 52px; border-radius: 16px; }
   .login-card { padding: 24px 16px 18px; border-radius: 26px; }
   .reply-btn span { display: none; }
