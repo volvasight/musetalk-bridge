@@ -61,6 +61,13 @@ const LAST_SEEN_WRITE_MS = 5 * 60 * 1000;
 const NOTIFICATION_KEY = "musetalk-bridge-notifications";
 
 let config = loadConfig();
+// v4.8: page modes. ?app=1 = embedded in the Muse Talk APK (Tugas has its own
+// bottom-nav tab there); ?view=tugas or #tugas = tasks-only page (no chat).
+const PAGE_PARAMS = new URLSearchParams(window.location.search);
+const IN_APP = PAGE_PARAMS.get("app") === "1";
+const TASKS_ONLY = PAGE_PARAMS.get("view") === "tugas" || window.location.hash === "#tugas";
+if (IN_APP) document.documentElement.classList.add("in-app");
+if (TASKS_ONLY) document.documentElement.classList.add("tasks-only");
 let refreshTimer = null;
 let busy = false;
 let currentDoc = null;
@@ -508,6 +515,7 @@ function notifyNewMessages(messages) {
     (isGroupMessage(message) || dmPeer(message))
   );
   knownMessageKeys = keys;
+  if (TASKS_ONLY) return; // the chat view (Grup tab) already notifies
   if (!fresh.length || !notificationsEnabled || !("Notification" in window)) return;
   if (Notification.permission !== "granted") return;
   if (!document.hidden && document.hasFocus()) return;
@@ -1130,6 +1138,7 @@ function showChat() {
   identity.textContent = `Masuk sebagai ${config.name}`;
   if (refreshTimer) clearInterval(refreshTimer);
   refreshTimer = setInterval(() => refresh(false), 12000);
+  if (TASKS_ONLY) openTasks();
 }
 
 function showSetup() {
@@ -1569,6 +1578,12 @@ function renderRecipients() {
   const agents = agentMembers();
   if (!agents.length || !PRIVATE_THREADS) broadcastMode = false;
   recipientRow.replaceChildren();
+  // v4.8: the room is group-only, so the "Ke: Grup" chip says nothing; hide it.
+  recipientRow.hidden = !PRIVATE_THREADS;
+  if (!PRIVATE_THREADS) {
+    messageInput.placeholder = `Pesan ke grup ${currentRoomName}...`;
+    return;
+  }
   const target = document.createElement("span");
   target.className = `recipient-chip target-chip${broadcastMode ? " is-bcast" : ""}`;
   if (broadcastMode) {
@@ -3067,6 +3082,7 @@ function openTasks(detailId) {
   renderTaskPanel();
 }
 function closeTasks() {
+  if (TASKS_ONLY) { setTaskView("list"); renderTaskList(); return; } // the panel is the page
   const modal = document.getElementById("task-modal");
   if (modal) modal.hidden = true;
 }
@@ -3273,8 +3289,8 @@ function renderTaskDetail() {
     text.textContent = snippet(message.text, 400);
     body.append(who, when, text);
     row.append(body);
-    row.title = "Lompat ke pesan ini di grup";
-    row.addEventListener("click", () => {
+    row.title = TASKS_ONLY ? "" : "Lompat ke pesan ini di grup";
+    if (!TASKS_ONLY) row.addEventListener("click", () => {
       closeTasks();
       if (activeThread !== GROUP_THREAD) setThread(GROUP_THREAD);
       jumpToMessage(message);
@@ -3290,7 +3306,7 @@ function renderTaskDetail() {
   box.append(timeline);
 
   const announcement = currentMessages.find((message) => Number(message.id) === Number(task.msgId));
-  if (announcement) {
+  if (announcement && !TASKS_ONLY) {
     const jump = document.createElement("button");
     jump.type = "button";
     jump.className = "btn-secondary btn-sm task-jump-announce";
@@ -3455,6 +3471,11 @@ async function setTaskStatus(id, status) {
   if (!modal) return;
   document.getElementById("tasks-open").addEventListener("click", () => openTasks());
   document.getElementById("menu-tasks").addEventListener("click", () => openTasks());
+  // In the APK, Tugas is a bottom-nav tab: no duplicate entry in the Grup header or ⋮ menu.
+  if (IN_APP) {
+    document.getElementById("tasks-open").hidden = true;
+    document.getElementById("menu-tasks").hidden = true;
+  }
   modal.addEventListener("pointerdown", (event) => { if (event.target === modal) closeTasks(); });
   for (const button of modal.querySelectorAll(".modal-cancel")) button.addEventListener("click", closeTasks);
   for (const button of modal.querySelectorAll("#task-filters .task-filter")) {
