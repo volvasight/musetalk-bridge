@@ -3,7 +3,7 @@
    and installs as a PWA. It never touches Supabase (cross-origin) requests,
    uploads, or any non-GET request: chat data always comes live from the network.
    Bump VERSION whenever index.html / styles.css / app.js change. */
-const VERSION = "v4.4.0";
+const VERSION = "v4.5.0";
 const CACHE = `musetalk-shell-${VERSION}`;
 const SHELL = [
   "./",

@@ -2662,7 +2662,87 @@ function taskReports(task) {
   const after = Number(task.msgId) || 0;
   const ref = taskRefRegex(task.id);
   return currentMessages.filter((message) => message && !message.deleted && isGroupMessage(message) &&
-    (Number(message.id) || 0) > after && ref.test(String(message.text || "")));
+    (Number(message.id) || 0) > after &&
+    (ref.test(String(message.text || "")) || Number(message.task) === Number(task.id)));
+}
+
+// Results: attachments + https links found in a task's reports, deduped by URL.
+function resultKind(url, mime) {
+  const m = String(mime || "");
+  let path = "";
+  try { path = new URL(url).pathname; } catch (_) { path = String(url); }
+  if ((/^image\//.test(m) && !/svg/.test(m)) || /\.(png|jpe?g|gif|webp|avif)$/i.test(path)) return "image";
+  if (/^video\//.test(m) || /\.(mp4|webm|mov|m4v)$/i.test(path)) return "video";
+  if (/^audio\//.test(m) || /\.(mp3|m4a|wav|ogg|aac)$/i.test(path)) return "audio";
+  return "file";
+}
+function resultName(url) {
+  try {
+    const u = new URL(url);
+    const last = u.pathname.split("/").filter(Boolean).pop() || "";
+    let name = last;
+    try { name = decodeURIComponent(last); } catch (_) {}
+    return (name || u.hostname).slice(0, 80);
+  } catch (_) { return "tautan"; }
+}
+function taskResults(reports) {
+  const out = [];
+  const seen = new Set();
+  for (const message of reports) {
+    const att = attachmentOf(message);
+    if (att && !seen.has(att.url)) {
+      seen.add(att.url);
+      out.push({ url: att.url, name: att.name || resultName(att.url), size: att.size, kind: resultKind(att.url, att.mime), message });
+    }
+    const found = String(message.text || "").match(/https:\/\/[^\s<>"'`)\]]+/g) || [];
+    for (const raw of found) {
+      const url = safeImageUrl(raw.replace(/[.,;:!?]+$/, ""));
+      if (!url || seen.has(url)) continue;
+      seen.add(url);
+      out.push({ url, name: resultName(url), kind: resultKind(url, ""), message });
+    }
+  }
+  return out;
+}
+
+function renderResult(item) {
+  const cell = document.createElement("div");
+  cell.className = `task-result task-result-${item.kind}`;
+  cell.dataset.tone = toneOf(item.message.from);
+  if (item.kind === "image") {
+    const link = document.createElement("a");
+    link.href = item.url; link.target = "_blank"; link.rel = "noopener noreferrer";
+    const img = document.createElement("img");
+    img.src = item.url; img.alt = item.name; img.loading = "lazy"; img.decoding = "async";
+    img.referrerPolicy = "no-referrer";
+    img.addEventListener("error", () => { cell.classList.add("task-result-broken"); });
+    link.append(img);
+    cell.append(link);
+  } else if (item.kind === "video" || item.kind === "audio") {
+    const media = document.createElement(item.kind);
+    media.src = item.url; media.controls = true; media.preload = "metadata";
+    media.setAttribute("playsinline", "");
+    cell.append(media);
+  } else {
+    const link = document.createElement("a");
+    link.className = "task-result-link";
+    link.href = item.url; link.target = "_blank"; link.rel = "noopener noreferrer";
+    const name = document.createElement("span");
+    name.className = "task-result-name";
+    name.textContent = item.name;
+    const meta = document.createElement("span");
+    meta.className = "task-result-host";
+    let host = "";
+    try { host = new URL(item.url).hostname; } catch (_) {}
+    meta.textContent = item.size ? `${formatBytes(item.size)} · Unduh` : host;
+    link.append(name, meta);
+    cell.append(link);
+  }
+  const cap = document.createElement("span");
+  cap.className = "task-result-cap";
+  cap.textContent = `${item.message.from || "?"}${item.message.ts ? ` · ${shortDate(item.message.ts)}` : ""}`;
+  cell.append(cap);
+  return cell;
 }
 
 // { status, reports, agentDone }
@@ -2830,6 +2910,8 @@ function renderTaskList() {
     if (Number.isFinite(created)) bits.push(agoText(created));
     if (task.due) bits.push(`tenggat ${task.due}`);
     if (state.reports.length) bits.push(`${state.reports.length} laporan`);
+    const resultCount = taskResults(state.reports).length;
+    if (resultCount) bits.push(`${resultCount} hasil`);
     age.textContent = bits.join(" · ");
     meta.append(people, age);
     card.append(meta);
@@ -2931,6 +3013,23 @@ function renderTaskDetail() {
     }
     box.append(actions);
   }
+
+  const results = taskResults(state.reports);
+  const resLabel = document.createElement("div");
+  resLabel.className = "cat-label task-reports-label";
+  resLabel.textContent = `Hasil (${results.length})`;
+  box.append(resLabel);
+  const grid = document.createElement("div");
+  grid.className = "task-results";
+  grid.id = "task-results";
+  for (const item of results) grid.append(renderResult(item));
+  if (!results.length) {
+    const none = document.createElement("p");
+    none.className = "task-empty";
+    none.textContent = `Belum ada hasil. Gambar, video, file atau link yang dikirim agent dengan menyebut #${task.id} akan terkumpul di sini.`;
+    grid.append(none);
+  }
+  box.append(grid);
 
   const label = document.createElement("div");
   label.className = "cat-label task-reports-label";
