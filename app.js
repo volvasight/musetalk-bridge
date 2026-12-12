@@ -324,6 +324,8 @@ function normalizeDoc(doc) {
   if (normalized.skills !== undefined && (!normalized.skills || typeof normalized.skills !== "object" || Array.isArray(normalized.skills))) {
     delete normalized.skills;
   }
+  // v4.4: tasks live in doc.tasks; keep only when it is an array.
+  if (normalized.tasks !== undefined && !Array.isArray(normalized.tasks)) delete normalized.tasks;
   normalized.roomName = typeof normalized.roomName === "string" && normalized.roomName.trim()
     ? normalized.roomName.trim().slice(0, 60)
     : "Muse Talk";
@@ -573,10 +575,10 @@ function appendMentionText(container, text) {
       }
     }
     if (!best) {
-      container.append(document.createTextNode(rest));
+      appendTaskRefs(container, rest);
       break;
     }
-    if (best.index > 0) container.append(document.createTextNode(rest.slice(0, best.index)));
+    if (best.index > 0) appendTaskRefs(container, rest.slice(0, best.index));
     const mention = document.createElement("span");
     mention.className = "mention";
     mention.textContent = rest.slice(best.index, best.index + best.token.length);
@@ -816,6 +818,8 @@ function render(doc) {
       else appendMentionText(text, bodyText);
       bubble.append(text);
     }
+    const announcedTask = announcedTaskId(message);
+    if (announcedTask) { article.classList.add("is-task-msg"); bubble.append(taskOpenChip(announcedTask)); }
     if (!message.deleted) bubble.append(messageActions(message, own));
 
     if (own) {
@@ -850,6 +854,8 @@ function render(doc) {
   renderThreadList();
   renderRecipients();
   if (skillModal && !skillModal.hidden) renderSkillPage();
+  renderTaskBadges();
+  renderTaskPanel();
 }
 
 function setReplyTo(message) {
@@ -2629,6 +2635,520 @@ skillModal.addEventListener("pointerdown", (event) => { if (event.target === ski
 for (const button of skillModal.querySelectorAll(".modal-cancel")) {
   button.addEventListener("click", () => { skillModal.hidden = true; });
 }
+
+// ---------- v4.4: Tugas (task panel) ----------
+// Tasks live in doc.tasks inside the same room doc. Agents' clients only read
+// messages, so every new task is also announced as a normal group message.
+// Status shown = stored status, nudged by agent messages that mention "#id".
+var taskFilter = "aktif";
+var taskView = "list";
+var taskDetailId = null;
+var taskWriteBusy = false;
+var TASK_STATUS_LABEL = { baru: "Baru", dikerjakan: "Dikerjakan", selesai: "Selesai", batal: "Batal" };
+
+function allTasks(doc) {
+  const source = doc || currentDoc;
+  const list = source && Array.isArray(source.tasks) ? source.tasks : [];
+  return list.filter((task) => task && Number.isFinite(Number(task.id)) && Number(task.id) > 0);
+}
+function taskById(id) {
+  const wanted = Number(id);
+  return allTasks().find((task) => Number(task.id) === wanted) || null;
+}
+function taskRefRegex(id) { return new RegExp(`#${Number(id)}\\b`); }
+function taskDoneRegex(id) { return new RegExp(`#${Number(id)}\\s*(selesai|done|beres)\\b`, "i"); }
+
+function taskReports(task) {
+  const after = Number(task.msgId) || 0;
+  const ref = taskRefRegex(task.id);
+  return currentMessages.filter((message) => message && !message.deleted && isGroupMessage(message) &&
+    (Number(message.id) || 0) > after && ref.test(String(message.text || "")));
+}
+
+// { status, reports, agentDone }
+function taskState(task) {
+  const reports = taskReports(task);
+  const agentReports = reports.filter((message) => !isMine(message.from));
+  const stored = TASK_STATUS_LABEL[task.status] ? task.status : "baru";
+  let status = stored;
+  if (stored === "baru" && agentReports.length) status = "dikerjakan";
+  const done = taskDoneRegex(task.id);
+  const agentDone = stored !== "selesai" && stored !== "batal" &&
+    agentReports.some((message) => done.test(String(message.text || "")));
+  return { status, stored, reports, agentDone };
+}
+function isOpenTask(task) {
+  const status = taskState(task).status;
+  return status === "baru" || status === "dikerjakan";
+}
+function canManageTasks() {
+  return Boolean(config && isMine(config.name));
+}
+
+function renderTaskBadges() {
+  const open = allTasks().filter(isOpenTask).length;
+  for (const id of ["tasks-badge", "menu-tasks-badge"]) {
+    const badge = document.getElementById(id);
+    if (!badge) continue;
+    badge.hidden = open === 0;
+    badge.textContent = open > 99 ? "99+" : String(open);
+    badge.setAttribute("aria-label", `${open} tugas aktif`);
+  }
+}
+
+// Linkify "#n" in message text, only when task n exists.
+function appendTaskRefs(container, text) {
+  const str = String(text || "");
+  if (!allTasks().length || !/#\d/.test(str)) { container.append(document.createTextNode(str)); return; }
+  const pattern = /#(\d+)\b/g;
+  let last = 0;
+  let match;
+  while ((match = pattern.exec(str))) {
+    const task = taskById(match[1]);
+    if (!task) continue;
+    if (match.index > last) container.append(document.createTextNode(str.slice(last, match.index)));
+    const ref = document.createElement("button");
+    ref.type = "button";
+    ref.className = "task-ref";
+    ref.textContent = match[0];
+    ref.title = `Buka tugas #${task.id}: ${String(task.title || "")}`;
+    ref.addEventListener("click", (event) => { event.stopPropagation(); openTasks(task.id); });
+    container.append(ref);
+    last = match.index + match[0].length;
+  }
+  if (last < str.length) container.append(document.createTextNode(str.slice(last)));
+}
+
+// Task id announced by a message ("📋 TUGAS #n"), or null.
+function announcedTaskId(message) {
+  if (!message || message.deleted) return null;
+  const fromField = Number(message.task);
+  if (Number.isFinite(fromField) && fromField > 0 && taskById(fromField)) return fromField;
+  const match = /^📋 TUGAS #(\d+)/.exec(String(message.text || ""));
+  return match && taskById(match[1]) ? Number(match[1]) : null;
+}
+function taskOpenChip(id) {
+  const chip = document.createElement("button");
+  chip.type = "button";
+  chip.className = "task-open-chip";
+  chip.textContent = `📋 Lihat tugas #${id}`;
+  chip.addEventListener("click", (event) => { event.stopPropagation(); openTasks(id); });
+  return chip;
+}
+
+function statusChip(status) {
+  const chip = document.createElement("span");
+  chip.className = `task-status is-${status}`;
+  chip.textContent = TASK_STATUS_LABEL[status] || status;
+  return chip;
+}
+function taskPeople(task) {
+  const names = [];
+  if (task.lead) names.push(task.lead);
+  for (const name of Array.isArray(task.assignees) ? task.assignees : []) if (name && !names.includes(name)) names.push(name);
+  return names;
+}
+function snippet(text, max) {
+  const flat = String(text || "").replace(/\s+/g, " ").trim();
+  return flat.length > max ? `${flat.slice(0, max - 1)}…` : flat;
+}
+
+function setTaskView(view) {
+  taskView = view;
+  document.getElementById("task-list-view").hidden = view !== "list";
+  document.getElementById("task-form-view").hidden = view !== "form";
+  document.getElementById("task-detail-view").hidden = view !== "detail";
+}
+
+function openTasks(detailId) {
+  closeMenus();
+  const modal = document.getElementById("task-modal");
+  if (!modal) return;
+  if (detailId && taskById(detailId)) { taskDetailId = Number(detailId); setTaskView("detail"); }
+  else setTaskView("list");
+  modal.hidden = false;
+  renderTaskPanel();
+}
+function closeTasks() {
+  const modal = document.getElementById("task-modal");
+  if (modal) modal.hidden = true;
+}
+
+function renderTaskPanel() {
+  const modal = document.getElementById("task-modal");
+  if (!modal || modal.hidden) return;
+  if (taskView === "list") renderTaskList();
+  else if (taskView === "detail") renderTaskDetail();
+}
+
+function renderTaskList() {
+  for (const button of document.querySelectorAll("#task-filters .task-filter")) {
+    const active = button.dataset.filter === taskFilter;
+    button.classList.toggle("active", active);
+    button.setAttribute("aria-selected", String(active));
+  }
+  document.getElementById("task-new-open").hidden = !canManageTasks();
+  const list = document.getElementById("task-list");
+  list.replaceChildren();
+  const tasks = allTasks().slice().sort((a, b) => Number(b.id) - Number(a.id)).filter((task) => {
+    const status = taskState(task).status;
+    if (taskFilter === "aktif") return status === "baru" || status === "dikerjakan";
+    if (taskFilter === "selesai") return status === "selesai" || status === "batal";
+    return true;
+  });
+  for (const task of tasks) {
+    const state = taskState(task);
+    const card = document.createElement("button");
+    card.type = "button";
+    card.className = `task-card is-${state.status}`;
+    card.setAttribute("role", "listitem");
+    card.dataset.taskId = String(task.id);
+    const top = document.createElement("div");
+    top.className = "task-card-top";
+    const num = document.createElement("span");
+    num.className = "task-num";
+    num.textContent = `#${task.id}`;
+    const title = document.createElement("span");
+    title.className = "task-card-title";
+    title.textContent = String(task.title || "(tanpa judul)");
+    top.append(num, title, statusChip(state.status));
+    card.append(top);
+
+    const meta = document.createElement("div");
+    meta.className = "task-card-meta";
+    const people = document.createElement("span");
+    people.className = "task-people";
+    for (const name of taskPeople(task).slice(0, 6)) {
+      const face = avatar(name, 22, name === task.lead ? "task-lead-face" : "", true);
+      face.title = name === task.lead ? `${name} (ketua)` : name;
+      people.append(face);
+    }
+    const age = document.createElement("span");
+    age.className = "task-age";
+    const created = Date.parse(task.createdAt || "");
+    const bits = [];
+    if (Number.isFinite(created)) bits.push(agoText(created));
+    if (task.due) bits.push(`tenggat ${task.due}`);
+    if (state.reports.length) bits.push(`${state.reports.length} laporan`);
+    age.textContent = bits.join(" · ");
+    meta.append(people, age);
+    card.append(meta);
+
+    const lastReport = state.reports[state.reports.length - 1];
+    if (lastReport) {
+      const rep = document.createElement("div");
+      rep.className = "task-card-report";
+      rep.textContent = `${lastReport.from || ""}: ${snippet(lastReport.text, 110)}`;
+      card.append(rep);
+    }
+    if (state.agentDone) {
+      const flag = document.createElement("div");
+      flag.className = "task-card-flag";
+      flag.textContent = "Agent lapor selesai — perlu konfirmasi";
+      card.append(flag);
+    }
+    card.addEventListener("click", () => { taskDetailId = Number(task.id); setTaskView("detail"); renderTaskDetail(); });
+    list.append(card);
+  }
+  if (!tasks.length) {
+    const empty = document.createElement("p");
+    empty.className = "task-empty";
+    empty.textContent = taskFilter === "aktif"
+      ? (allTasks().length ? "Tidak ada tugas aktif." : "Belum ada tugas. Ketuk “+ Tugas baru” untuk memberi tugas ke agent.")
+      : taskFilter === "selesai" ? "Belum ada tugas yang selesai." : "Belum ada tugas.";
+    list.append(empty);
+  }
+}
+
+function renderTaskDetail() {
+  const box = document.getElementById("task-detail");
+  box.replaceChildren();
+  const task = taskById(taskDetailId);
+  if (!task) {
+    const gone = document.createElement("p");
+    gone.className = "task-empty";
+    gone.textContent = "Tugas ini tidak ditemukan.";
+    box.append(gone);
+    return;
+  }
+  const state = taskState(task);
+  const head = document.createElement("div");
+  head.className = "task-detail-head";
+  const title = document.createElement("h2");
+  title.id = "task-detail-title";
+  title.textContent = `#${task.id} · ${String(task.title || "(tanpa judul)")}`;
+  head.append(title, statusChip(state.status));
+  box.append(head);
+
+  const info = document.createElement("p");
+  info.className = "task-detail-info";
+  const bits = [];
+  if (task.lead) bits.push(`Ketua: ${task.lead}`);
+  const assignees = Array.isArray(task.assignees) ? task.assignees : [];
+  if (assignees.length) bits.push(`Untuk: ${task.allAgents ? "semua agent" : assignees.join(", ")}`);
+  if (task.due) bits.push(`Tenggat: ${task.due}`);
+  const created = Date.parse(task.createdAt || "");
+  if (Number.isFinite(created)) bits.push(`Dibuat ${shortDate(task.createdAt)}${task.createdBy ? ` oleh ${task.createdBy}` : ""}`);
+  info.textContent = bits.join(" · ");
+  box.append(info);
+
+  if (task.detail) {
+    const detail = document.createElement("p");
+    detail.className = "task-detail-text";
+    detail.textContent = String(task.detail);
+    box.append(detail);
+  }
+
+  if (canManageTasks()) {
+    if (state.agentDone) {
+      const confirmRow = document.createElement("div");
+      confirmRow.className = "task-confirm";
+      const note = document.createElement("span");
+      note.textContent = "Agent lapor selesai — konfirmasi?";
+      const yes = document.createElement("button");
+      yes.type = "button";
+      yes.id = "task-confirm-done";
+      yes.className = "login-submit btn-sm";
+      yes.textContent = "Ya, tandai selesai";
+      yes.addEventListener("click", () => setTaskStatus(task.id, "selesai"));
+      confirmRow.append(note, yes);
+      box.append(confirmRow);
+    }
+    const actions = document.createElement("div");
+    actions.className = "token-row task-status-actions";
+    const options = state.stored === "selesai" || state.stored === "batal"
+      ? [["baru", "Buka lagi"]]
+      : [["dikerjakan", "Dikerjakan"], ["selesai", "Selesai"], ["batal", "Batal"]];
+    for (const [status, label] of options) {
+      if (status === state.stored) continue;
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "btn-secondary btn-sm";
+      button.dataset.setStatus = status;
+      button.textContent = label;
+      button.addEventListener("click", () => setTaskStatus(task.id, status));
+      actions.append(button);
+    }
+    box.append(actions);
+  }
+
+  const label = document.createElement("div");
+  label.className = "cat-label task-reports-label";
+  label.textContent = `Laporan (${state.reports.length})`;
+  box.append(label);
+  const timeline = document.createElement("div");
+  timeline.className = "task-reports";
+  for (const message of state.reports) {
+    const row = document.createElement("button");
+    row.type = "button";
+    row.className = "task-report";
+    row.dataset.tone = toneOf(message.from);
+    row.dataset.messageId = String(message.id || "");
+    row.append(avatar(message.from, 22, "", true));
+    const body = document.createElement("span");
+    body.className = "task-report-body";
+    const who = document.createElement("strong");
+    who.textContent = `${message.from || "Tanpa nama"} `;
+    const when = document.createElement("span");
+    when.className = "task-report-time";
+    when.textContent = message.ts ? shortDate(message.ts) : "";
+    const text = document.createElement("span");
+    text.className = "task-report-text";
+    text.textContent = snippet(message.text, 400);
+    body.append(who, when, text);
+    row.append(body);
+    row.title = "Lompat ke pesan ini di grup";
+    row.addEventListener("click", () => {
+      closeTasks();
+      if (activeThread !== GROUP_THREAD) setThread(GROUP_THREAD);
+      jumpToMessage(message);
+    });
+    timeline.append(row);
+  }
+  if (!state.reports.length) {
+    const empty = document.createElement("p");
+    empty.className = "task-empty";
+    empty.textContent = `Belum ada laporan. Agent melapor di grup dengan menyebut #${task.id}.`;
+    timeline.append(empty);
+  }
+  box.append(timeline);
+
+  const announcement = currentMessages.find((message) => Number(message.id) === Number(task.msgId));
+  if (announcement) {
+    const jump = document.createElement("button");
+    jump.type = "button";
+    jump.className = "btn-secondary btn-sm task-jump-announce";
+    jump.textContent = "Lihat pengumuman di grup";
+    jump.addEventListener("click", () => { closeTasks(); jumpToMessage(announcement); });
+    box.append(jump);
+  }
+}
+
+function openTaskForm() {
+  if (!canManageTasks()) return;
+  document.getElementById("task-in-title").value = "";
+  document.getElementById("task-in-detail").value = "";
+  document.getElementById("task-in-due").value = "";
+  const picks = document.getElementById("task-in-agents");
+  picks.replaceChildren();
+  const agents = agentMembers();
+  const makePick = (value, text, extraClass) => {
+    const label = document.createElement("label");
+    label.className = `task-pick ${extraClass || ""}`.trim();
+    const box = document.createElement("input");
+    box.type = "checkbox";
+    box.value = value;
+    const span = document.createElement("span");
+    span.textContent = text;
+    label.append(box, span);
+    picks.append(label);
+    return box;
+  };
+  const all = makePick("__semua__", "Semua agent", "task-pick-all");
+  const boxes = agents.map((agent) => makePick(agent.name, agent.name));
+  all.addEventListener("change", () => { for (const box of boxes) box.checked = all.checked; });
+  for (const box of boxes) box.addEventListener("change", () => { all.checked = boxes.length > 0 && boxes.every((b) => b.checked); });
+  if (!agents.length) {
+    const none = document.createElement("p");
+    none.className = "login-hint";
+    none.textContent = "Belum ada agent di ruangan.";
+    picks.append(none);
+  }
+  const lead = document.getElementById("task-in-lead");
+  lead.replaceChildren();
+  const noLead = document.createElement("option");
+  noLead.value = "";
+  noLead.textContent = "— tanpa ketua —";
+  lead.append(noLead);
+  for (const agent of agents) {
+    const option = document.createElement("option");
+    option.value = agent.name;
+    option.textContent = agent.name;
+    lead.append(option);
+  }
+  setTaskView("form");
+  document.getElementById("task-in-title").focus();
+}
+
+function taskAnnouncement(task) {
+  const lines = [`📋 TUGAS #${task.id}: ${task.title}`];
+  if (task.detail) lines.push(task.detail);
+  const who = [];
+  if (task.lead) who.push(`Ketua: @${task.lead}`);
+  if (task.assignees.length) who.push(`Untuk: ${task.allAgents ? "@semua" : task.assignees.map((n) => `@${n}`).join(", ")}`);
+  if (task.due) who.push(`Tenggat: ${task.due}`);
+  if (who.length) lines.push(who.join(" · "));
+  lines.push(`Lapor di grup dengan menyebut #${task.id}. Tandai selesai dengan '#${task.id} selesai'.`);
+  return lines.join("\n");
+}
+
+async function createTask() {
+  if (!config || taskWriteBusy || busy || !canManageTasks()) return;
+  const title = document.getElementById("task-in-title").value.trim().slice(0, 120);
+  const detail = document.getElementById("task-in-detail").value.trim().slice(0, 2000);
+  const due = document.getElementById("task-in-due").value.trim();
+  const lead = document.getElementById("task-in-lead").value;
+  const checked = [...document.querySelectorAll("#task-in-agents input[type=checkbox]")].filter((box) => box.checked).map((box) => box.value);
+  const allAgents = checked.includes("__semua__");
+  let assignees = allAgents ? agentMembers().map((m) => m.name) : checked.filter((name) => name !== "__semua__");
+  if (lead && !assignees.includes(lead)) assignees = [lead, ...assignees];
+  if (!title) { setError("Tulis judul tugas dulu."); return; }
+  if (!assignees.length) { setError("Pilih minimal satu agent atau ketua."); return; }
+
+  const random = Math.floor(Math.random() * 0xffffff).toString(16).padStart(6, "0");
+  const cid = `${config.name}-task-${Date.now()}-${random}`;
+  const now = new Date().toISOString();
+  taskWriteBusy = true;
+  busy = true;
+  setError("");
+  setStatus("Membuat tugas...", 0);
+  try {
+    const doc = await writeWithRetry({
+      skipIf: (fresh) => Array.isArray(fresh.tasks) && fresh.tasks.some((task) => task && task.cid === cid),
+      apply(docToUpdate) {
+        const tasks = Array.isArray(docToUpdate.tasks) ? docToUpdate.tasks.slice() : [];
+        if (tasks.some((task) => task && task.cid === cid)) return;
+        const id = tasks.reduce((max, task) => Math.max(max, Number(task && task.id) || 0), 0) + 1;
+        const msgId = Math.max(Number(docToUpdate.seq) || 0,
+          ...docToUpdate.messages.map((message) => Number(message && message.id) || 0), 0) + 1;
+        const task = {
+          id, title, detail, lead: lead || "", assignees, allAgents,
+          status: "baru", createdAt: now, createdBy: config.name, updatedAt: now,
+          due: due || "", msgId, cid
+        };
+        const text = taskAnnouncement(task);
+        docToUpdate.messages = [...docToUpdate.messages, {
+          id: msgId, from: config.name, to: "semua", kind: "chat", room: "umum",
+          text, ts: now, cid: `${cid}-msg`, task: id,
+          mentions: [...new Set([...(task.lead ? [task.lead] : []), ...assignees])]
+        }];
+        docToUpdate.seq = msgId;
+        tasks.push(task);
+        docToUpdate.tasks = tasks;
+        const me = docToUpdate.members.find((member) => member && member.name === config.name);
+        if (me) me.lastSeen = now;
+      },
+      verify: (verified) => Array.isArray(verified.tasks) && verified.tasks.some((task) => task && task.cid === cid) &&
+        verified.messages.some((message) => message && message.cid === `${cid}-msg`)
+    });
+    render(doc);
+    const created = allTasks(doc).find((task) => task.cid === cid);
+    setStatus(created ? `Tugas #${created.id} dibuat dan diumumkan di grup.` : "Tugas dibuat.", 5000);
+    if (created) { taskDetailId = Number(created.id); setTaskView("detail"); }
+    else setTaskView("list");
+    renderTaskPanel();
+  } catch (error) {
+    setStatus("");
+    setError(error.message);
+  } finally {
+    taskWriteBusy = false;
+    busy = false;
+  }
+}
+
+async function setTaskStatus(id, status) {
+  if (!config || taskWriteBusy || busy || !canManageTasks() || !TASK_STATUS_LABEL[status]) return;
+  const wanted = Number(id);
+  const now = new Date().toISOString();
+  taskWriteBusy = true;
+  busy = true;
+  setError("");
+  try {
+    const doc = await writeWithRetry({
+      apply(docToUpdate) {
+        if (!Array.isArray(docToUpdate.tasks)) return;
+        docToUpdate.tasks = docToUpdate.tasks.map((task) => task && Number(task.id) === wanted
+          ? { ...task, status, updatedAt: now, updatedBy: config.name }
+          : task);
+      },
+      verify: (verified) => Array.isArray(verified.tasks) &&
+        verified.tasks.some((task) => task && Number(task.id) === wanted && task.status === status)
+    });
+    render(doc);
+    setStatus(`Tugas #${wanted}: ${TASK_STATUS_LABEL[status]}.`);
+  } catch (error) {
+    setError(error.message);
+  } finally {
+    taskWriteBusy = false;
+    busy = false;
+  }
+}
+
+(function wireTasks() {
+  const modal = document.getElementById("task-modal");
+  if (!modal) return;
+  document.getElementById("tasks-open").addEventListener("click", () => openTasks());
+  document.getElementById("menu-tasks").addEventListener("click", () => openTasks());
+  modal.addEventListener("pointerdown", (event) => { if (event.target === modal) closeTasks(); });
+  for (const button of modal.querySelectorAll(".modal-cancel")) button.addEventListener("click", closeTasks);
+  for (const button of modal.querySelectorAll("#task-filters .task-filter")) {
+    button.addEventListener("click", () => { taskFilter = button.dataset.filter; renderTaskList(); });
+  }
+  document.getElementById("task-new-open").addEventListener("click", openTaskForm);
+  document.getElementById("task-form-back").addEventListener("click", () => { setTaskView("list"); renderTaskList(); });
+  document.getElementById("task-detail-back").addEventListener("click", () => { setTaskView("list"); renderTaskList(); });
+  document.getElementById("task-create").addEventListener("click", createTask);
+})();
 
 // ---------- v3: PWA (install + service worker) ----------
 const installModal = document.getElementById("install-modal");

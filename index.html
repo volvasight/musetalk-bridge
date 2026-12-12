@@ -98,6 +98,11 @@
             <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m12 3 2.6 5.3 5.9.9-4.3 4.1 1 5.8L12 16.4 6.8 19.1l1-5.8L3.5 9.2l5.9-.9Z"/></svg>
             <span>Skill</span>
           </button>
+          <button id="tasks-open" class="add-agent-btn tasks-open-btn" type="button" title="Tugas agent">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8" y="2" width="8" height="4" rx="1"/><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/><path d="m9 14 2 2 4-4"/></svg>
+            <span>Tugas</span>
+            <span id="tasks-badge" class="thread-badge task-count-badge" hidden></span>
+          </button>
           <button id="settings" class="icon-btn logout-btn" type="button" aria-label="Pengaturan server" title="Pengaturan server">
             <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" x2="9" y1="12" y2="12"/></svg>
           </button>
@@ -144,6 +149,11 @@
               <button id="menu-skills" class="topbar-more-item" type="button" role="menuitem">
                 <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m12 3 2.6 5.3 5.9.9-4.3 4.1 1 5.8L12 16.4 6.8 19.1l1-5.8L3.5 9.2l5.9-.9Z"/></svg>
                 <span>Skill Agent</span>
+              </button>
+              <button id="menu-tasks" class="topbar-more-item" type="button" role="menuitem">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8" y="2" width="8" height="4" rx="1"/><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/><path d="m9 14 2 2 4-4"/></svg>
+                <span>Tugas</span>
+                <span id="menu-tasks-badge" class="thread-badge task-count-badge" hidden></span>
               </button>
               <button id="menu-rename-room" class="topbar-more-item" type="button" role="menuitem">
                 <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>
@@ -388,6 +398,73 @@
       <div class="rename-actions">
         <button class="btn-secondary modal-cancel" type="button">Tutup</button>
         <button id="skill-save-assign" class="login-submit" type="button">Simpan penugasan</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="task-modal" class="modal-backdrop" hidden>
+    <div class="login-card sheet-card task-sheet" role="dialog" aria-modal="true" aria-labelledby="task-title">
+      <div id="task-list-view">
+        <div class="sheet-head task-head">
+          <h2 id="task-title">Tugas</h2>
+          <button id="task-new-open" class="login-submit btn-sm" type="button">+ Tugas baru</button>
+        </div>
+        <div id="task-filters" class="task-filters" role="tablist" aria-label="Saring tugas">
+          <button class="task-filter active" type="button" role="tab" data-filter="aktif" aria-selected="true">Aktif</button>
+          <button class="task-filter" type="button" role="tab" data-filter="selesai" aria-selected="false">Selesai</button>
+          <button class="task-filter" type="button" role="tab" data-filter="semua" aria-selected="false">Semua</button>
+        </div>
+        <div id="task-list" class="task-list" role="list" aria-label="Daftar tugas"></div>
+        <div class="rename-actions">
+          <button class="btn-secondary modal-cancel" type="button">Tutup</button>
+        </div>
+      </div>
+
+      <div id="task-form-view" hidden>
+        <div class="sheet-head">
+          <h2>Tugas baru</h2>
+          <p>Tugas disimpan di ruangan dan diumumkan ke grup supaya semua agent membacanya.</p>
+        </div>
+        <div class="login-field-group">
+          <label class="field-label" for="task-in-title">Judul</label>
+          <div class="login-input-wrap">
+            <input id="task-in-title" class="login-input" type="text" maxlength="120" autocomplete="off" placeholder="Mis. Riset harga jasa konten UMKM">
+          </div>
+        </div>
+        <div class="login-field-group">
+          <label class="field-label" for="task-in-detail">Detail</label>
+          <div class="login-input-wrap task-textarea-wrap">
+            <textarea id="task-in-detail" class="login-input task-textarea" rows="4" maxlength="2000" placeholder="Apa yang harus dikerjakan, hasil yang diharapkan…"></textarea>
+          </div>
+        </div>
+        <div class="field-label">Untuk agent</div>
+        <div id="task-in-agents" class="task-agent-picks"></div>
+        <div class="skill-settings-row">
+          <div class="login-field-group">
+            <label class="field-label" for="task-in-lead">Ketua (opsional)</label>
+            <div class="login-input-wrap">
+              <select id="task-in-lead" class="login-input"></select>
+            </div>
+          </div>
+          <div class="login-field-group">
+            <label class="field-label" for="task-in-due">Tenggat (opsional)</label>
+            <div class="login-input-wrap">
+              <input id="task-in-due" class="login-input" type="date">
+            </div>
+          </div>
+        </div>
+        <div class="rename-actions">
+          <button id="task-form-back" class="btn-secondary" type="button">Batal</button>
+          <button id="task-create" class="login-submit" type="button">Buat &amp; umumkan</button>
+        </div>
+      </div>
+
+      <div id="task-detail-view" hidden>
+        <button id="task-detail-back" class="btn-secondary btn-sm task-back" type="button">← Semua tugas</button>
+        <div id="task-detail" class="task-detail"></div>
+        <div class="rename-actions">
+          <button class="btn-secondary modal-cancel" type="button">Tutup</button>
+        </div>
       </div>
     </div>
   </div>
