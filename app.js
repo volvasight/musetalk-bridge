@@ -73,7 +73,9 @@ let busy = false;
 let currentDoc = null;
 let currentMembers = [];
 let currentMessages = [];
-let currentRoomName = "Muse Talk";
+let currentRoomName = "NABEAT";
+// v4.9: rebrand. Rooms created earlier store roomName "Muse Talk"; show NABEAT instead (display only).
+function displayRoomName(name) { return /^muse\s*talk(\s*bridge)?$/i.test(String(name || "").trim()) ? "NABEAT" : name; }
 let replyToMessage = null;
 let openEmojiMessageKey = null;
 let knownMessageKeys = null;
@@ -132,16 +134,18 @@ const moonIcon = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" st
 const eyeIcon = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>';
 const eyeOffIcon = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9.88 9.88a3 3 0 1 0 4.24 4.24"/><path d="M10.73 5.08A10.43 10.43 0 0 1 12 5c7 0 10 7 10 7a13.16 13.16 0 0 1-1.67 2.68"/><path d="M6.61 6.61A13.526 13.526 0 0 0 2 12s3 7 10 7a9.74 9.74 0 0 0 5.39-1.61"/><line x1="2" x2="22" y1="2" y2="22"/></svg>';
 
-const THEMES = ["dark", "light", "krem"];
-const THEME_META = { dark: "#000000", light: "#E6E9EF", krem: "#4B3B8F" };
-const THEME_LABEL = { dark: "Mode Terang", light: "Tema Senja", krem: "Mode Gelap AMOLED" };
+// v4.9: 4th theme "clay" (claymorphism + neumorphism, soft pastel, no white). Default for new visitors.
+const THEMES = ["dark", "light", "krem", "clay"];
+const DEFAULT_THEME = "clay";
+const THEME_META = { dark: "#000000", light: "#E6E9EF", krem: "#4B3B8F", clay: "#E6DDF3" };
+const THEME_LABEL = { dark: "Mode Terang", light: "Tema Senja", krem: "Tema Clay", clay: "Mode Gelap AMOLED" };
 function applyTheme(theme) {
-  const next = THEMES.includes(theme) ? theme : "dark";
+  const next = THEMES.includes(theme) ? theme : DEFAULT_THEME;
   document.documentElement.dataset.theme = next;
   localStorage.setItem(THEME_KEY, next);
   document.querySelector('meta[name="theme-color"]').content = THEME_META[next];
   for (const button of [document.getElementById("setup-theme"), document.getElementById("chat-theme")]) {
-    button.innerHTML = next === "krem" ? moonIcon : sunIcon;
+    button.innerHTML = next === "clay" ? moonIcon : sunIcon;
     button.setAttribute("aria-label", "Ganti ke " + THEME_LABEL[next]);
     button.title = THEME_LABEL[next];
   }
@@ -335,7 +339,7 @@ function normalizeDoc(doc) {
   if (normalized.tasks !== undefined && !Array.isArray(normalized.tasks)) delete normalized.tasks;
   normalized.roomName = typeof normalized.roomName === "string" && normalized.roomName.trim()
     ? normalized.roomName.trim().slice(0, 60)
-    : "Muse Talk";
+    : "NABEAT";
   return normalized;
 }
 
@@ -679,7 +683,7 @@ function render(doc) {
   currentDoc = normalized;
   currentMembers = normalized.members.filter((member) => member && member.name && !isTombstoned(normalized, member));
   currentMessages = visibleMessages(normalized);
-  currentRoomName = normalized.roomName;
+  currentRoomName = displayRoomName(normalized.roomName);
   roomNameLabel.textContent = currentRoomName;
 
   const members = currentMembers;
@@ -3521,7 +3525,7 @@ function openInstall() {
     return;
   }
   if (deferredInstall) {
-    setInstallText(["Pasang Muse Talk di layar utama HP supaya bisa dibuka seperti aplikasi biasa, layar penuh, tanpa bilah alamat."]);
+    setInstallText(["Pasang NABEAT di layar utama HP supaya bisa dibuka seperti aplikasi biasa, layar penuh, tanpa bilah alamat."]);
     installGo.hidden = false;
   } else if (isIos()) {
     setInstallText([
@@ -3552,7 +3556,7 @@ window.addEventListener("appinstalled", () => {
   deferredInstall = null;
   installModal.hidden = true;
   refreshInstallButton();
-  setStatus("Muse Talk terpasang di HP.");
+  setStatus("NABEAT terpasang di HP.");
 });
 menuInstall.addEventListener("click", openInstall);
 installGo.addEventListener("click", async () => {
@@ -3602,7 +3606,7 @@ if ("serviceWorker" in navigator && window.isSecureContext) {
 refreshInstallButton();
 
 updateNotificationButton();
-applyTheme(localStorage.getItem(THEME_KEY) || "dark");
+applyTheme(localStorage.getItem(THEME_KEY) || DEFAULT_THEME);
 if (config) {
   showChat();
   refresh(false);

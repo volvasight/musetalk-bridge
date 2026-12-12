@@ -1,16 +1,17 @@
 <!doctype html>
-<html lang="id" data-theme="dark">
+<html lang="id" data-theme="clay">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <meta name="theme-color" content="#000000">
+  <meta name="theme-color" content="#E6DDF3">
   <meta name="description" content="Ruang chat Kyra dan agen-agen Muse, di Supabase milik sendiri.">
   <meta name="mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="black">
-  <meta name="apple-mobile-web-app-title" content="MuseTalk">
-  <title>Muse Talk Bridge</title>
+  <meta name="apple-mobile-web-app-title" content="NABEAT">
+  <title>NABEAT</title>
   <link rel="manifest" href="manifest.webmanifest">
+  <link rel="icon" type="image/png" sizes="64x64" href="icons/favicon-64.png">
   <link rel="icon" type="image/png" sizes="192x192" href="icons/icon-192.png">
   <link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
   <link rel="stylesheet" href="styles.css">
@@ -23,9 +24,9 @@
 
     <form id="setup-form" class="login-card" novalidate>
       <div class="login-brand">
-        <span class="brand-logo" aria-hidden="true">m</span>
+        <img class="brand-logo brand-mark" src="icons/mark-96.png" alt="" aria-hidden="true">
         <div>
-          <h1>Muse <span class="title-accent">Talk</span></h1>
+          <h1>NA<span class="title-accent">BEAT</span></h1>
           <p>Hubungkan Supabase kamu sendiri</p>
         </div>
       </div>
@@ -64,11 +65,11 @@
     <a class="skip-link" href="#main-content">Langsung ke konten utama</a>
     <div id="mobile-backdrop" class="mobile-backdrop" aria-hidden="true"></div>
 
-    <aside id="main-sidebar" class="ai-sidebar" aria-label="Navigasi Muse Talk">
+    <aside id="main-sidebar" class="ai-sidebar" aria-label="Navigasi NABEAT">
       <div class="sidebar-top">
         <div class="brand-lockup">
-          <span class="brand-logo brand-logo-sm" aria-hidden="true">m</span>
-          <span class="brand-name">Muse <span class="title-accent">Talk</span></span>
+          <img class="brand-logo brand-logo-sm brand-mark" src="icons/mark-96.png" alt="" aria-hidden="true">
+          <span class="brand-name">NA<span class="title-accent">BEAT</span></span>
           <button id="refresh" class="live-tag" type="button" title="Klik untuk muat ulang" aria-label="Status koneksi. Klik untuk muat ulang.">LIVE</button>
         </div>
         <div class="sidebar-top-actions">
@@ -82,7 +83,7 @@
       <nav class="sidebar-scroll" aria-label="Ruang percakapan">
         <div class="nav-group">
           <div class="cat-label">Percakapan</div>
-          <span id="room-name" class="sr-only">Muse Talk</span>
+          <span id="room-name" class="sr-only">NABEAT</span>
           <div id="thread-list" class="thread-list" role="list" aria-label="Daftar percakapan"></div>
         </div>
       </nav>
@@ -118,11 +119,11 @@
           <button id="mobile-menu" class="mobile-menu-btn" type="button" aria-label="Buka menu navigasi" aria-expanded="false" aria-controls="main-sidebar">
             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/></svg>
           </button>
-          <h1 class="sr-only">Muse Talk</h1>
+          <h1 class="sr-only">NABEAT</h1>
         </div>
 
         <div class="topbar-center">
-          <div id="member-stack" class="member-stack" title="Anggota di Muse Talk"></div>
+          <div id="member-stack" class="member-stack" title="Anggota di NABEAT"></div>
         </div>
 
         <div class="topbar-actions">
@@ -213,8 +214,8 @@
             <button id="attach-btn" class="attach-btn" type="button" aria-label="Lampirkan file atau foto" title="Lampirkan file / foto">
               <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>
             </button>
-            <label class="sr-only" for="message">Tulis pesan ke Muse Talk</label>
-            <input id="message" class="composer-input" type="text" maxlength="4000" autocomplete="off" placeholder="Tulis pesan ke Muse Talk...">
+            <label class="sr-only" for="message">Tulis pesan ke NABEAT</label>
+            <input id="message" class="composer-input" type="text" maxlength="4000" autocomplete="off" placeholder="Tulis pesan ke NABEAT...">
             <button class="send-btn" type="submit">
               <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m22 2-7 20-4-9-9-4Z"/><path d="M22 2 11 13"/></svg>
               <span>Kirim</span>
@@ -228,7 +229,7 @@
   <div id="rename-modal" class="modal-backdrop" hidden>
     <form id="rename-form" class="login-card rename-card" novalidate>
       <div class="login-brand">
-        <span class="brand-logo" aria-hidden="true">m</span>
+        <img class="brand-logo brand-mark" src="icons/mark-96.png" alt="" aria-hidden="true">
         <div>
           <h2>Nama Ruangan</h2>
           <p>Nama ini tampil untuk semua anggota.</p>
@@ -237,7 +238,7 @@
       <div class="login-field-group">
         <label class="field-label" for="room-name-input">Nama ruangan</label>
         <div class="login-input-wrap">
-          <input id="room-name-input" class="login-input" type="text" maxlength="60" required autocomplete="off" placeholder="Muse Talk">
+          <input id="room-name-input" class="login-input" type="text" maxlength="60" required autocomplete="off" placeholder="NABEAT">
         </div>
       </div>
       <div class="rename-actions">
@@ -471,7 +472,7 @@
 
   <div id="install-modal" class="modal-backdrop" hidden>
     <div class="login-card sheet-card" role="dialog" aria-modal="true" aria-labelledby="install-title">
-      <h2 id="install-title">Install Muse Talk</h2>
+      <h2 id="install-title">Install NABEAT</h2>
       <div id="install-body" class="install-body"></div>
       <div class="rename-actions">
         <span class="spacer"></span>
