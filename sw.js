@@ -1,9 +1,9 @@
-/* NABEAT (Muse Talk Bridge) service worker.
+/* Muse Talk Bridge service worker.
    Caches ONLY the app shell (same-origin static files) so the app opens fast
    and installs as a PWA. It never touches Supabase (cross-origin) requests,
    uploads, or any non-GET request: chat data always comes live from the network.
    Bump VERSION whenever index.html / styles.css / app.js change. */
-const VERSION = "v4.9.0";
+const VERSION = "v4.8.1";
 const CACHE = `musetalk-shell-${VERSION}`;
 const SHELL = [
   "./",
@@ -15,9 +15,7 @@ const SHELL = [
   "./icons/icon-512.png",
   "./icons/icon-maskable-192.png",
   "./icons/icon-maskable-512.png",
-  "./icons/apple-touch-icon.png",
-  "./icons/favicon-64.png",
-  "./icons/mark-96.png"
+  "./icons/apple-touch-icon.png"
 ];
 
 self.addEventListener("install", (event) => {

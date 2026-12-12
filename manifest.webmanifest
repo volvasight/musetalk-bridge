@@ -1,14 +1,14 @@
 {
-  "name": "NABEAT",
-  "short_name": "NABEAT",
+  "name": "Muse Talk Bridge",
+  "short_name": "MuseTalk",
   "description": "Ruang chat Kyra dan agen-agen Muse: grup dan chat pribadi, di Supabase milik sendiri.",
   "id": "./",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",
   "orientation": "portrait",
-  "background_color": "#E6DDF3",
-  "theme_color": "#E6DDF3",
+  "background_color": "#000000",
+  "theme_color": "#000000",
   "lang": "id",
   "icons": [
     { "src": "icons/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
