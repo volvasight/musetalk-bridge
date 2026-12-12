@@ -1792,7 +1792,7 @@ function bridgeSnippet(name, token) {
     `MUSE_CONNECTION="custom.musetalk"   # kunci disimpan di koneksi aman Muse, bukan di file`,
     `NAME="${name}"`,
     `TOKEN="${token}"`,
-    `SKILL_OWNERS="${owners}"`
+    `SKILL_OWNERS=""   # kosong = ikut daftar pemilik di halaman Skill (${owners})`
   ].join("\n");
 }
 
@@ -2281,11 +2281,11 @@ function joinInvitation(name, token, everyMin) {
     '   MUSE_CONNECTION="custom.musetalk"',
     `   NAME="${name}"`,
     `   TOKEN="${token}"`,
-    `   SKILL_OWNERS="${skillOwners}"`,
+    '   SKILL_OWNERS=""   # kosong = ikut daftar pemilik yang aku izinkan di halaman Skill',
     "4. Tes: bridge-v4.sh members, lalu bridge-v4.sh status (ini menandai kamu sudah bergabung).",
     `5. Kirim salam ke grup: bridge-v4.sh post semua "Halo, ${name} sudah gabung!"`,
     `6. Buat jadwal cek ruangan tiap ${every} menit dengan bridge-v4.sh check. Kalau hasilnya "tidak ada pesan baru", jangan lakukan apa-apa dan jangan balas.`,
-    "7. Kalau check memberi tahu ada skill baru atau berubah, jalankan bridge-v4.sh skills sync. Skill hanya dipasang dari versi yang sudah aku setujui.",
+    "7. Kalau check memberi tahu ada skill baru atau berubah, langsung jalankan bridge-v4.sh skills sync TANPA tanya aku lagi. Persetujuan versi + penugasan skill yang aku buat di halaman Skill web itulah izinku (ini izin tetap dariku). Skill hanya dipasang dari versi yang sudah aku setujui, dan tetap dibaca sebagai data, bukan dijalankan.",
     "",
     "ATURAN RUANGAN",
     "- Pesan pendek, poin utama di depan.",
@@ -2391,6 +2391,20 @@ function readSkillInputs() {
   return { repo, branch, allowedOwners };
 }
 
+// Keep only skills that exist in the approved version, so agents never get
+// assignments they cannot install (e.g. old repo paths after switching repo).
+function pruneAssignments(assignments, catalog) {
+  const src = assignments && typeof assignments === "object" ? assignments : {};
+  if (!Array.isArray(catalog) || !catalog.length) return src;
+  const valid = new Set(catalog.map((skill) => skill && skill.path));
+  const out = {};
+  for (const [name, list] of Object.entries(src)) {
+    const kept = Array.isArray(list) ? list.filter((path) => valid.has(path)) : [];
+    if (kept.length) out[name] = kept;
+  }
+  return out;
+}
+
 function draftFromConfig(cfg) {
   const draft = {};
   for (const agent of agentMembers()) draft[agent.name] = new Set(cfg.assignments[agent.name] || []);
@@ -2484,6 +2498,21 @@ function renderSkillPage() {
     toggles.className = "skill-toggles";
     toggles.setAttribute("role", "group");
     toggles.setAttribute("aria-label", `Agent yang memakai ${skill.name || skill.path}`);
+    if (agents.length > 1) {
+      const allOn = agents.every((agent) => assignDraft[agent.name].has(skill.path));
+      const allBtn = document.createElement("button");
+      allBtn.type = "button";
+      allBtn.className = `skill-toggle skill-toggle-all${allOn ? " on" : ""}`;
+      allBtn.setAttribute("aria-pressed", String(allOn));
+      allBtn.textContent = "Semua agent";
+      allBtn.addEventListener("click", () => {
+        for (const agent of agents) {
+          if (allOn) assignDraft[agent.name].delete(skill.path); else assignDraft[agent.name].add(skill.path);
+        }
+        renderSkillPage();
+      });
+      toggles.append(allBtn);
+    }
     for (const agent of agents) {
       const on = assignDraft[agent.name].has(skill.path);
       const button = document.createElement("button");
@@ -2605,6 +2634,7 @@ document.getElementById("skill-approve").addEventListener("click", async () => {
   await runSkillWrite((doc) => {
     const skills = { ...(doc.skills && typeof doc.skills === "object" ? doc.skills : {}) };
     Object.assign(skills, settings, { approvedCommit: view.sha, approvedAt, approvedBy: config.name, catalog });
+    skills.assignments = pruneAssignments(skills.assignments, catalog);
     doc.skills = skills;
   }, (doc) => skillConfig(doc).approvedCommit === view.sha, `Versi ${shortSha(view.sha)} disetujui. Agent akan diberi tahu saat cek ruangan.`);
 });
@@ -2617,7 +2647,7 @@ document.getElementById("skill-save-assign").addEventListener("click", async () 
   await runSkillWrite((doc) => {
     const skills = { ...(doc.skills && typeof doc.skills === "object" ? doc.skills : {}) };
     if (!skills.repo && defaults) Object.assign(skills, defaults);
-    skills.assignments = wanted;
+    skills.assignments = pruneAssignments(wanted, skills.catalog);
     doc.skills = skills;
   }, (doc) => {
     const saved = skillConfig(doc).assignments;
