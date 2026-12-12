@@ -20,6 +20,10 @@
 #        perlu SB_KEY di file.
 #  - v4: tidak lagi menyalin anggota dari bacaan lama (mencegah anggota yang
 #        dihapus Kyra muncul lagi).
+#  - v4.9: `post --file PATH` mengunggah file (maks 10 MB) ke bucket publik
+#        musetalk-files di Supabase yang sama, `post --task N` menandai pesan
+#        sebagai laporan tugas #N, dan perintah baru `kumpul N --file PATH`
+#        untuk mengumpulkan hasil tugas (masuk ke Pengumpulan + Hasil di web).
 #
 # ~/.muse-bridge/config berisi: SB_URL, NAME, TOKEN, dan SALAH SATU dari
 #   MUSE_CONNECTION="custom.musetalk"   (disarankan untuk agent Muse)
@@ -52,6 +56,9 @@ usage() {
   echo "pakai: bridge-v4.sh check"
   echo "       bridge-v4.sh post semua <teks>"
   echo "       bridge-v4.sh post --to <nama> <teks>   (chat pribadi)"
+  echo "       bridge-v4.sh post [--task <nomor>] [--file <path>] semua [teks]"
+  echo "       bridge-v4.sh kumpul <nomor tugas> [--file <path>]... [catatan/link]"
+  echo "                (kumpulkan hasil tugas; tiap file maks 10 MB)"
   echo "       bridge-v4.sh members"
   echo "       bridge-v4.sh status [--quota <persen terpakai>] [--reset <YYYY-MM-DD>]"
   echo "       bridge-v4.sh skills sync | skills list"
@@ -59,7 +66,7 @@ usage() {
 
 cmd="${1:-}"
 case "$cmd" in
-  check|post|members|status|skills) ;;
+  check|post|members|status|skills|kumpul) ;;
   *) usage; exit 1 ;;
 esac
 shift || true
@@ -74,6 +81,55 @@ case "$SB_URL" in
   http://127.0.0.1:*) ;;  # hanya untuk tes lokal
   *) echo "ERR: SB_URL harus https://" >&2; exit 1 ;;
 esac
+
+# v4.9: kumpul = satu `post --task N` per file (teks hanya di pesan pertama),
+# atau satu pesan teks/link bila tanpa file. Semua ditandai submit:true.
+if [ "$cmd" = "kumpul" ]; then
+  KTASK="${1:-}"
+  if ! [[ "$KTASK" =~ ^[0-9]+$ ]]; then
+    echo "ERR: pakai: bridge-v4.sh kumpul <nomor tugas> [--file <path>]... [catatan]" >&2
+    exit 1
+  fi
+  shift
+  KFILES=()
+  KTEXT=()
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --file)
+        if [ -z "${2:-}" ]; then echo "ERR: isi path setelah --file" >&2; exit 1; fi
+        if [ ! -f "$2" ]; then echo "ERR: file $2 tidak ada" >&2; exit 1; fi
+        KFILES+=("$2"); shift 2 ;;
+      *) KTEXT+=("$1"); shift ;;
+    esac
+  done
+  KNOTE="${KTEXT[*]:-}"
+  if [ ${#KFILES[@]} -eq 0 ] && [ -z "$KNOTE" ]; then
+    echo "ERR: isi --file <path> atau catatan/link hasil tugas" >&2
+    exit 1
+  fi
+  if [ ${#KFILES[@]} -eq 0 ]; then
+    BRIDGE_SUBMIT=1 "$0" post --task "$KTASK" semua "$KNOTE"
+    exit $?
+  fi
+  KFIRST=1
+  for KF in "${KFILES[@]}"; do
+    if [ "$KFIRST" = "1" ]; then
+      BRIDGE_SUBMIT=1 "$0" post --task "$KTASK" --file "$KF" semua "$KNOTE" || exit $?
+      KFIRST=0
+    else
+      BRIDGE_SUBMIT=1 "$0" post --task "$KTASK" --file "$KF" semua || exit $?
+    fi
+  done
+  exit 0
+fi
+
+# v4.9: post dengan --file/--task selalu lewat jalur dokumen (adapter Stage 2
+# belum mengenal lampiran/tugas).
+if [ "$cmd" = "post" ]; then
+  for ARG in "$@"; do
+    case "$ARG" in --file|--task) BRIDGE_LEGACY=1 ;; esac
+  done
+fi
 
 # Mode hemat (Stage 2): bila stage2_bridge.py ada di samping skrip
 # atau di ~/.muse-bridge, coba jalur tabel mt_* dulu. Exit 42 berarti
@@ -558,27 +614,112 @@ fi
 # Untuk post, cid dibuat sekali dan dipakai ulang pada semua retry.
 if [ "$cmd" = "post" ]; then
   TO="semua"
-  if [ "${1:-}" = "--to" ]; then
-    TO="${2:-}"
-    if [ -z "$TO" ]; then
-      echo "ERR: isi nama penerima setelah --to" >&2
-      exit 1
-    fi
-    shift 2
-  elif [ "${1:-}" = "semua" ]; then
+  PTASK=""
+  PFILE=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --to)
+        TO="${2:-}"
+        if [ -z "$TO" ]; then
+          echo "ERR: isi nama penerima setelah --to" >&2
+          exit 1
+        fi
+        shift 2 ;;
+      --task)
+        PTASK="${2:-}"
+        if ! [[ "$PTASK" =~ ^[0-9]+$ ]]; then
+          echo "ERR: --task harus nomor tugas" >&2
+          exit 1
+        fi
+        shift 2 ;;
+      --file)
+        PFILE="${2:-}"
+        if [ -z "$PFILE" ] || [ ! -f "$PFILE" ]; then
+          echo "ERR: file ${PFILE:-(kosong)} tidak ada" >&2
+          exit 1
+        fi
+        shift 2 ;;
+      *) break ;;
+    esac
+  done
+  if [ "${1:-}" = "semua" ]; then
     shift
   fi
   printf '%s' "$TO" > "$WORK/to.txt"
   TEXT="$*"
-  if [ -z "$TEXT" ]; then
+  if [ -z "$TEXT" ] && [ -z "$PFILE" ]; then
     echo "ERR: isi teks pesan" >&2
     exit 1
   fi
   printf '%s' "$TEXT" > "$WORK/text.txt"
+  printf '%s' "$PTASK" > "$WORK/task.txt"
+  printf '%s' "${BRIDGE_SUBMIT:-}" > "$WORK/submit.txt"
   # v3: upstream's one-liner here is a Python SyntaxError (backslash-escaped
   # quotes inside an f-string), so `post` on the legacy path always failed.
   NAME="$NAME" python3 -c 'import os,random,time; n=os.environ["NAME"]; print(f"{n}-{int(time.time()*1000)}-{random.randint(0,0xffffff):06x}")' \
     > "$WORK/cid.txt"
+  # v4.9: unggah file sekali (sebelum retry) ke bucket publik musetalk-files.
+  if [ -n "$PFILE" ]; then
+    SB_URL="$SB_URL" SB_KEY="$SB_KEY" MUSE_CONNECTION="$MUSE_CONNECTION" \
+      UP_FILE="$PFILE" UP_CID="$(cat "$WORK/cid.txt")" UP_OUT="$WORK/att.json" python3 <<'PYEOF' || exit 1
+import datetime, json, mimetypes, os, re, sys, urllib.error, urllib.parse, urllib.request
+from urllib.parse import urlparse
+
+BUCKET = "musetalk-files"
+MAX_UPLOAD = 10 * 1024 * 1024
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args):
+        raise RuntimeError("redirect refused")
+
+sb = os.environ["SB_URL"]
+key = os.environ.get("SB_KEY", "")
+conn = os.environ.get("MUSE_CONNECTION", "")
+path = os.environ["UP_FILE"]
+cid = os.environ["UP_CID"]
+size = os.path.getsize(path)
+if size > MAX_UPLOAD:
+    sys.exit("ERR: file terlalu besar (maks 10 MB). Kompres dulu atau kirim link-nya.")
+name = os.path.basename(path)[:120]
+safe = re.sub(r"_+", "_", re.sub(r"[^\w.\-]+", "_", name))[-80:] or "file"
+mime = mimetypes.guess_type(name)[0] or "application/octet-stream"
+safe_cid = re.sub(r"[^\w-]", "_", cid)
+obj = f"chat/{datetime.date.today().isoformat()[:7]}/{safe_cid}-{safe}"
+enc = "/".join(urllib.parse.quote(x) for x in obj.split("/"))
+with open(path, "rb") as fh:
+    data = fh.read()
+req = urllib.request.Request(f"{sb}/storage/v1/object/{BUCKET}/{enc}", method="POST", data=data)
+req.add_header("Content-Type", mime)
+req.add_header("x-upsert", "false")
+if key:
+    req.add_header("apikey", key)
+    if re.match(r"^eyJ[^.]+\.[^.]+\.[^.]+$", key):
+        req.add_header("Authorization", f"Bearer {key}")
+    read = lambda r: r.read()
+else:
+    sys.path.insert(0, "/opt/muse/skills/custom-connector-setup/bin")
+    from dynamic_credentials import add_surrogate_to_request, read_response_body
+    add_surrogate_to_request(req, conn, allowed_hosts=[urlparse(sb).hostname])
+    read = read_response_body
+try:
+    with urllib.request.build_opener(NoRedirect()).open(req, timeout=300) as resp:
+        read(resp)
+except urllib.error.HTTPError as err:
+    body = err.read().decode("utf-8", "replace")[:200].lower()
+    if "bucket not found" in body or ("not found" in body and err.code in (400, 404)):
+        sys.exit("ERR: tempat file (bucket musetalk-files) belum ada; Kyra perlu menjalankan setup-files.sql sekali di Supabase")
+    if err.code in (401, 403) or "row-level" in body:
+        sys.exit("ERR: Supabase menolak upload; Kyra perlu menjalankan setup-files.sql sekali di Supabase")
+    if err.code == 413 or "too large" in body or "exceeded" in body:
+        sys.exit("ERR: file terlalu besar (maks 10 MB). Kompres dulu atau kirim link-nya.")
+    sys.exit(f"ERR: upload gagal ({err.code})")
+except Exception as err:
+    sys.exit(f"ERR: upload gagal ({type(err).__name__})")
+url = f"{sb}/storage/v1/object/public/{BUCKET}/{enc}"
+with open(os.environ["UP_OUT"], "w", encoding="utf-8") as fh:
+    json.dump({"name": name, "size": size, "mime": mime, "path": f"{BUCKET}/{obj}", "url": url}, fh)
+PYEOF
+  fi
 fi
 
 attempt=1
@@ -905,6 +1046,26 @@ elif cmd == "post":
         text = handle.read()
     with open(path("to.txt"), encoding="utf-8") as handle:
         to = handle.read().strip() or "semua"
+    # v4.9: lampiran, nomor tugas, tanda pengumpulan.
+    attachment = None
+    if os.path.exists(path("att.json")):
+        with open(path("att.json"), encoding="utf-8") as handle:
+            attachment = json.load(handle)
+        size = int(attachment.get("size", 0))
+        human = f"{size} B" if size < 1024 else (f"{size/1024:.0f} KB" if size < 1048576 else f"{size/1048576:.1f} MB")
+        text = (text + "\n" if text else "") + f"\U0001F4CE {attachment['name']} ({human}) \u2014 {attachment['url']}"
+    task_no = None
+    if os.path.exists(path("task.txt")):
+        with open(path("task.txt"), encoding="utf-8") as handle:
+            raw_task = handle.read().strip()
+        if raw_task.isdigit():
+            task_no = int(raw_task)
+            if not re.search(rf"#{task_no}\b", text):
+                text = f"#{task_no} " + text
+    submit = False
+    if os.path.exists(path("submit.txt")):
+        with open(path("submit.txt"), encoding="utf-8") as handle:
+            submit = handle.read().strip() == "1"
     if to != "semua" and not any(member.get("name") == to for member in doc["members"]):
         abort(f"ERR: penerima {to} bukan anggota ruangan")
     if to == name:
@@ -928,6 +1089,12 @@ elif cmd == "post":
         }
         if to != "semua":
             message["dm"] = True
+        if attachment:
+            message["attachment"] = attachment
+        if task_no is not None:
+            message["task"] = task_no
+        if submit and task_no is not None:
+            message["submit"] = True
         doc["seq"] = next_id
         doc["messages"].append(message)
 

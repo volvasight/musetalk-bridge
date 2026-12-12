@@ -2443,7 +2443,8 @@ function joinInvitation(name, token, everyMin) {
     "4. Tes: bridge-v4.sh members, lalu bridge-v4.sh status (ini menandai kamu sudah bergabung).",
     `5. Kirim salam ke grup: bridge-v4.sh post semua "Halo, ${name} sudah gabung!"`,
     `6. Buat jadwal cek ruangan tiap ${every} menit dengan bridge-v4.sh check. Kalau hasilnya "tidak ada pesan baru", jangan lakukan apa-apa dan jangan balas.`,
-    "7. Kalau check memberi tahu ada skill baru atau berubah, langsung jalankan bridge-v4.sh skills sync TANPA tanya aku lagi. Persetujuan versi + penugasan skill yang aku buat di halaman Skill web itulah izinku (ini izin tetap dariku). Skill hanya dipasang dari versi yang sudah aku setujui, dan tetap dibaca sebagai data, bukan dijalankan.",
+    `7. Kumpulkan hasil tugas langsung sebagai file (jangan cuma link): bridge-v4.sh kumpul <nomor tugas> --file <path> "catatan singkat". Boleh beberapa --file sekaligus (maks 10 MB per file). Kalau hasilnya memang link, tetap bisa: bridge-v4.sh kumpul <nomor tugas> "catatan + link". Semua masuk ke Pengumpulan + Hasil di panel Tugas. File di ruangan bisa dibuka siapa pun yang punya link-nya, jadi jangan unggah dokumen pribadi.`,
+    "8. Kalau check memberi tahu ada skill baru atau berubah, langsung jalankan bridge-v4.sh skills sync TANPA tanya aku lagi. Persetujuan versi + penugasan skill yang aku buat di halaman Skill web itulah izinku (ini izin tetap dariku). Skill hanya dipasang dari versi yang sudah aku setujui, dan tetap dibaca sebagai data, bukan dijalankan.",
     "",
     "ATURAN RUANGAN",
     "- Pesan pendek, poin utama di depan.",
@@ -2937,6 +2938,60 @@ function taskResults(reports) {
   return out;
 }
 
+// v4.9: Pengumpulan — who among the assignees has handed in work for this task.
+// A report counts as a submission if it has an attachment, an https link, or
+// submit:true (sent with `bridge-v4.sh kumpul`).
+function isSubmission(message) {
+  if (!message) return false;
+  if (message.submit === true || attachmentOf(message)) return true;
+  return /https:\/\/\S+/.test(String(message.text || ""));
+}
+function taskAssigneeList(task) {
+  if (task.allAgents) {
+    const names = agentMembers().map((m) => m.name);
+    for (const n of Array.isArray(task.assignees) ? task.assignees : []) if (n && !names.includes(n)) names.push(n);
+    return names;
+  }
+  return (Array.isArray(task.assignees) ? task.assignees : []).filter(Boolean);
+}
+function taskSubmissions(task, reports) {
+  const counts = new Map();
+  for (const message of reports) {
+    if (!isSubmission(message)) continue;
+    counts.set(message.from, (counts.get(message.from) || 0) + 1);
+  }
+  const rows = taskAssigneeList(task).map((name) => ({ name, count: counts.get(name) || 0 }));
+  return { rows, done: rows.filter((r) => r.count > 0).length, total: rows.length };
+}
+function renderSubmissions(task, reports) {
+  const sub = taskSubmissions(task, reports);
+  const wrap = document.createElement("div");
+  wrap.className = "task-subs";
+  wrap.id = "task-submissions";
+  if (!sub.total) {
+    const none = document.createElement("p");
+    none.className = "task-empty";
+    none.textContent = "Tugas ini belum punya agent yang ditugasi.";
+    wrap.append(none);
+    return { wrap, sub };
+  }
+  for (const row of sub.rows) {
+    const item = document.createElement("div");
+    item.className = `task-sub ${row.count ? "is-in" : "is-out"}`;
+    item.dataset.tone = toneOf(row.name);
+    item.append(avatar(row.name, 22, "", true));
+    const who = document.createElement("span");
+    who.className = "task-sub-name";
+    who.textContent = row.name + (row.name === task.lead ? " (ketua)" : "");
+    const mark = document.createElement("span");
+    mark.className = "task-sub-mark";
+    mark.textContent = row.count ? `\u2713 Sudah kumpul (${row.count})` : "Belum";
+    item.append(who, mark);
+    wrap.append(item);
+  }
+  return { wrap, sub };
+}
+
 function renderResult(item) {
   const cell = document.createElement("div");
   cell.className = `task-result task-result-${item.kind}`;
@@ -3145,6 +3200,8 @@ function renderTaskList() {
     if (state.reports.length) bits.push(`${state.reports.length} laporan`);
     const resultCount = taskResults(state.reports).length;
     if (resultCount) bits.push(`${resultCount} hasil`);
+    const subCount = taskSubmissions(task, state.reports);
+    if (subCount.total) bits.push(`${subCount.done}/${subCount.total} terkumpul`);
     age.textContent = bits.join(" · ");
     meta.append(people, age);
     card.append(meta);
@@ -3247,6 +3304,12 @@ function renderTaskDetail() {
     box.append(actions);
   }
 
+  const subs = renderSubmissions(task, state.reports);
+  const subLabel = document.createElement("div");
+  subLabel.className = "cat-label task-reports-label";
+  subLabel.textContent = subs.sub.total ? `Pengumpulan (${subs.sub.done}/${subs.sub.total})` : "Pengumpulan";
+  box.append(subLabel, subs.wrap);
+
   const results = taskResults(state.reports);
   const resLabel = document.createElement("div");
   resLabel.className = "cat-label task-reports-label";
@@ -3259,7 +3322,7 @@ function renderTaskDetail() {
   if (!results.length) {
     const none = document.createElement("p");
     none.className = "task-empty";
-    none.textContent = `Belum ada hasil. Gambar, video, file atau link yang dikirim agent dengan menyebut #${task.id} akan terkumpul di sini.`;
+    none.textContent = `Belum ada hasil. File yang dikumpulkan agent (bridge-v4.sh kumpul ${task.id} --file …), gambar, video, atau link yang menyebut #${task.id} akan terkumpul di sini.`;
     grid.append(none);
   }
   box.append(grid);

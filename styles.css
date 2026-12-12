@@ -858,6 +858,11 @@ select.login-input option { background: var(--surface-2); color: var(--text); }
 }
 :is([data-theme="light"],[data-theme="krem"]) .task-confirm { background: #e3f6ea; color: #12703e; }
 .task-reports-label { margin: 6px 0 6px; }
+.task-subs { display: flex; flex-direction: column; gap: 6px; margin-bottom: 12px; }
+.task-sub { display: flex; align-items: center; gap: 8px; min-width: 0; padding: 8px 10px; border-radius: 12px; background: var(--surface-2, rgba(127,127,127,.08)); color: var(--text); }
+.task-sub-name { flex: 1 1 auto; min-width: 0; font-size: 13px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.task-sub-mark { flex: 0 0 auto; font-size: 12px; font-weight: 600; padding: 3px 9px; border-radius: 999px; border: 1px solid var(--outline, rgba(127,127,127,.3)); color: var(--text-3, var(--text-2)); }
+.task-sub.is-in .task-sub-mark { color: var(--success); border-color: currentColor; }
 .task-results { display: grid; grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: 8px; margin-bottom: 12px; }
 .task-results > .task-empty { grid-column: 1 / -1; }
 .task-result { display: flex; flex-direction: column; gap: 4px; min-width: 0; padding: 6px; border-radius: 12px; background: var(--surface-2, rgba(127,127,127,.08)); }
