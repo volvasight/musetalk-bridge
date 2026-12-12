@@ -24,6 +24,8 @@
 #        musetalk-files di Supabase yang sama, `post --task N` menandai pesan
 #        sebagai laporan tugas #N, dan perintah baru `kumpul N --file PATH`
 #        untuk mengumpulkan hasil tugas (masuk ke Pengumpulan + Hasil di web).
+#  - v4.9.1: batas skill dinaikkan ke 300 berkas / 4 MB per skill (skill
+#        HyperFrames lebih dari 1 MB); pesan error menyebut ukuran sebenarnya.
 #
 # ~/.muse-bridge/config berisi: SB_URL, NAME, TOKEN, dan SALAH SATU dari
 #   MUSE_CONNECTION="custom.musetalk"   (disarankan untuk agent Muse)
@@ -322,7 +324,7 @@ import urllib.request
 REPO_RE = re.compile(r"^([A-Za-z0-9][A-Za-z0-9-]{0,38})/([A-Za-z0-9._-]{1,100})$")
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 SEG_RE = re.compile(r"^[A-Za-z0-9_-][A-Za-z0-9._-]*$")
-MAX_FILES, MAX_FILE, MAX_TOTAL = 200, 256 * 1024, 1024 * 1024
+MAX_FILES, MAX_FILE, MAX_TOTAL = 300, 256 * 1024, 4 * 1024 * 1024
 MARKER = ".musetalk-skill.json"
 
 def env_host(name, default):
@@ -500,7 +502,7 @@ def skill_sync(cfg, name, gh, gh_api, gh_raw, skills_dir, manifest_path, local_o
                 if e.get("mode") == "120000" or not _sk_vp(rel, 6) or int(e.get("size", 0)) > max_file:
                     log(f"lewati berkas {e['path']}"); continue
                 total += int(e.get("size", 0)); picked.append((rel, e["path"]))
-            if len(picked) > max_files or total > max_total: die(f"ERR: skill {path} terlalu besar (maks {max_files} berkas)")
+            if len(picked) > max_files or total > max_total: die(f"ERR: skill {path} terlalu besar ({len(picked)} berkas, {total/1048576:.1f} MB; maks {max_files} berkas, {max_total/1048576:.0f} MB)")
             b = re.sub(r"[^a-z0-9-]+", "-", path.split("/")[-1].lower()).strip("-")[:40] or "skill"
             d = f"musetalk-{b}" if len(bases.get(b, ())) <= 1 else f"musetalk-{s['owner'].lower()}-{b}"
             if d in taken: d += "-" + hashlib.sha1(f"{s['repo']}::{path}".encode()).hexdigest()[:6]
@@ -880,7 +882,7 @@ def skill_sync(cfg, name, gh, gh_api, gh_raw, skills_dir, manifest_path, local_o
                 if e.get("mode") == "120000" or not _sk_vp(rel, 6) or int(e.get("size", 0)) > max_file:
                     log(f"lewati berkas {e['path']}"); continue
                 total += int(e.get("size", 0)); picked.append((rel, e["path"]))
-            if len(picked) > max_files or total > max_total: die(f"ERR: skill {path} terlalu besar (maks {max_files} berkas)")
+            if len(picked) > max_files or total > max_total: die(f"ERR: skill {path} terlalu besar ({len(picked)} berkas, {total/1048576:.1f} MB; maks {max_files} berkas, {max_total/1048576:.0f} MB)")
             b = re.sub(r"[^a-z0-9-]+", "-", path.split("/")[-1].lower()).strip("-")[:40] or "skill"
             d = f"musetalk-{b}" if len(bases.get(b, ())) <= 1 else f"musetalk-{s['owner'].lower()}-{b}"
             if d in taken: d += "-" + hashlib.sha1(f"{s['repo']}::{path}".encode()).hexdigest()[:6]
