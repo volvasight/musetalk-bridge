@@ -796,3 +796,6 @@ select.login-input option { background: var(--surface-2); color: var(--text); }
 [data-theme="krem"] .topbar-more-menu, [data-theme="krem"] .plus-popover { box-shadow: 0 12px 30px rgba(34,30,51,0.18); border: 1px solid #d6ccf0; }
 [data-theme="krem"] [data-tone="0"] { --tone: #c23a5a; }
 [data-theme="krem"] [data-tone="4"] { --tone: #4b3b8f; }
+
+/* v4.3: group-only room */
+.thread-bar[hidden], #profile-dm[hidden] { display: none !important; }

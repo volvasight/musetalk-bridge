@@ -1418,9 +1418,12 @@ const megaphoneIcon = '<svg width="15" height="15" viewBox="0 0 24 24" fill="non
 const groupIcon = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75"/></svg>';
 const lockIcon = '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>';
 const GROUP_THREAD = "__grup__";
+// v4.3: private chats live in each agent's own muse.ai chat (APK), so the web
+// room shows only the group. Old private messages stay hidden, not deleted.
+const PRIVATE_THREADS = false;
 const THREAD_KEY = "musetalk-bridge-thread";
 const threadBar = document.getElementById("thread-bar");
-let activeThread = localStorage.getItem(THREAD_KEY) || GROUP_THREAD;
+let activeThread = PRIVATE_THREADS ? (localStorage.getItem(THREAD_KEY) || GROUP_THREAD) : GROUP_THREAD;
 let broadcastMode = false;
 let threadBaseline = null;
 let pendingJump = null;
@@ -1475,7 +1478,7 @@ function markThreadRead(thread, messages) {
 }
 
 function setThread(thread, jumpTo) {
-  activeThread = thread || GROUP_THREAD;
+  activeThread = PRIVATE_THREADS ? (thread || GROUP_THREAD) : GROUP_THREAD;
   localStorage.setItem(THREAD_KEY, activeThread);
   broadcastMode = false;
   unreadBoundaryReady = false;
@@ -1489,6 +1492,8 @@ function setThread(thread, jumpTo) {
 function renderThreadBar() {
   if (!threadBar || !config) return;
   threadBar.replaceChildren();
+  threadBar.hidden = !PRIVATE_THREADS;
+  if (!PRIVATE_THREADS) return;
   const threads = [GROUP_THREAD, ...agentMembers().map((m) => m.name)];
   for (const thread of threads) {
     const isGroup = thread === GROUP_THREAD;
@@ -1556,7 +1561,7 @@ function recipientPill(message) {
 function renderRecipients() {
   if (!recipientRow || !config) return;
   const agents = agentMembers();
-  if (!agents.length) broadcastMode = false;
+  if (!agents.length || !PRIVATE_THREADS) broadcastMode = false;
   recipientRow.replaceChildren();
   const target = document.createElement("span");
   target.className = `recipient-chip target-chip${broadcastMode ? " is-bcast" : ""}`;
@@ -1587,7 +1592,7 @@ function renderRecipients() {
   bcast.innerHTML = `${megaphoneIcon}<span>${broadcastMode ? "Batal kirim ke semua" : "Kirim pribadi ke semua agent"}</span>`;
   bcast.title = "Kirim pesan yang sama sebagai chat pribadi terpisah ke setiap agent (bukan ke grup)";
   bcast.addEventListener("click", () => { broadcastMode = !broadcastMode; renderRecipients(); messageInput.focus(); });
-  recipientRow.append(bcast);
+  if (PRIVATE_THREADS) recipientRow.append(bcast);
 
   messageInput.placeholder = broadcastMode
     ? `Pesan pribadi ke ${agents.length} agent...`
@@ -1883,7 +1888,7 @@ function openProfile(name) {
   document.getElementById("avatar-url").value = profileAvatarDraft;
   const isSelf = Boolean(config && name === config.name);
   document.getElementById("member-remove").hidden = isSelf;
-  document.getElementById("profile-dm").hidden = isMine(name);
+  document.getElementById("profile-dm").hidden = !PRIVATE_THREADS || isMine(name);
   document.getElementById("profile-token-wrap").hidden = member.role === "Owner" || isSelf;
   const snippet = document.getElementById("profile-snippet");
   snippet.hidden = true;
@@ -2036,7 +2041,7 @@ function threadPreview(thread) {
 function renderThreadList() {
   if (!threadList || !config) return;
   threadList.replaceChildren();
-  for (const thread of [GROUP_THREAD, ...agentMembers().map((m) => m.name)]) {
+  for (const thread of PRIVATE_THREADS ? [GROUP_THREAD, ...agentMembers().map((m) => m.name)] : [GROUP_THREAD]) {
     const isGroup = thread === GROUP_THREAD;
     const row = document.createElement("button");
     row.type = "button";
