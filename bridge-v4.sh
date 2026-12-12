@@ -26,6 +26,10 @@
 #        untuk mengumpulkan hasil tugas (masuk ke Pengumpulan + Hasil di web).
 #  - v4.9.1: batas skill dinaikkan ke 300 berkas / 4 MB per skill (skill
 #        HyperFrames lebih dari 1 MB); pesan error menyebut ukuran sebenarnya.
+#  - v4.9.4: sync skill membaca daftar berkas dari katalog ruangan lalu
+#        unduh per berkas dari raw.githubusercontent.com, jadi tidak
+#        kena batas 60/jam api.github.com tanpa login. Daftar berkas
+#        lama (sebelum v4.9.4) tetap lewat api.github.com sekali.
 #
 # ~/.muse-bridge/config berisi: SB_URL, NAME, TOKEN, dan SALAH SATU dari
 #   MUSE_CONNECTION="custom.musetalk"   (disarankan untuk agent Muse)
@@ -392,6 +396,24 @@ _SK_SEG = re.compile(r"^[A-Za-z0-9_-][A-Za-z0-9._-]*$")
 def _sk_paths(cat):
     return {c.get("path") for c in (cat if isinstance(cat, list) else []) if isinstance(c, dict) and isinstance(c.get("path"), str)}
 
+def _sk_lists(cat):
+    # v4.9.4: the web catalog carries each skill's file list ([relpath, bytes]),
+    # captured when Kyra approved the commit. Sync then downloads per file from
+    # raw.githubusercontent.com and never touches api.github.com, whose
+    # 60/hr unauthenticated limit agents sharing one cloud IP kept exhausting.
+    out = {}
+    for c in (cat if isinstance(cat, list) else []):
+        if not isinstance(c, dict) or not isinstance(c.get("path"), str): continue
+        lst = c.get("list")
+        if not isinstance(lst, list) or not lst: continue
+        items = []
+        for it in lst:
+            if (isinstance(it, list) and len(it) == 2 and isinstance(it[0], str)
+                    and isinstance(it[1], int) and it[1] >= 0):
+                items.append((it[0], it[1]))
+        if items: out[c["path"]] = items
+    return out
+
 def skill_sources(cfg):
     out, seen = [], set()
     for s in (cfg.get("sources") if isinstance(cfg.get("sources"), list) else []):
@@ -400,12 +422,12 @@ def skill_sources(cfg):
         m = _SK_REPO.match(repo)
         if not m or not _SK_SHA.match(commit) or repo.lower() in seen: continue
         seen.add(repo.lower())
-        out.append({"repo": repo, "owner": m.group(1), "name": m.group(2), "commit": commit, "paths": _sk_paths(s.get("catalog"))})
+        out.append({"repo": repo, "owner": m.group(1), "name": m.group(2), "commit": commit, "paths": _sk_paths(s.get("catalog")), "lists": _sk_lists(s.get("catalog"))})
     if not out:
         repo, commit = str(cfg.get("repo", "")), str(cfg.get("approvedCommit", ""))
         m = _SK_REPO.match(repo)
         if m and _SK_SHA.match(commit):
-            out.append({"repo": repo, "owner": m.group(1), "name": m.group(2), "commit": commit, "paths": _sk_paths(cfg.get("catalog"))})
+            out.append({"repo": repo, "owner": m.group(1), "name": m.group(2), "commit": commit, "paths": _sk_paths(cfg.get("catalog")), "lists": _sk_lists(cfg.get("catalog"))})
     return out
 
 def skill_assigned(cfg, name, sources):
@@ -489,19 +511,32 @@ def skill_sync(cfg, name, gh, gh_api, gh_raw, skills_dir, manifest_path, local_o
     try:
         trees = {}
         for s, path in got:
-            if s["repo"] not in trees:
-                t = json.loads(gh(f"{gh_api}/repos/{s['owner']}/{s['name']}/git/trees/{s['commit']}?recursive=1", 8 << 20))
-                trees[s["repo"]] = t.get("tree", []) if isinstance(t, dict) else []
-            entries = trees[s["repo"]]
-            files = [e for e in entries if isinstance(e, dict) and e.get("type") == "blob" and str(e.get("path", "")).startswith(path + "/")]
-            if not any(e.get("path") == path + "/SKILL.md" for e in files):
-                log(f"lewati {s['repo']}::{path}: tidak ada SKILL.md di {s['commit'][:7]}"); continue
-            picked, total = [], 0
-            for e in files:
-                rel = e["path"][len(path) + 1:]
-                if e.get("mode") == "120000" or not _sk_vp(rel, 6) or int(e.get("size", 0)) > max_file:
-                    log(f"lewati berkas {e['path']}"); continue
-                total += int(e.get("size", 0)); picked.append((rel, e["path"]))
+            listed = s.get("lists", {}).get(path)
+            if listed:
+                # Catalog file list from approval time: no api.github.com call.
+                if not any(rel == "SKILL.md" for rel, _sz in listed):
+                    log(f"lewati {s['repo']}::{path}: tidak ada SKILL.md di {s['commit'][:7]}"); continue
+                picked, total = [], 0
+                for rel, size in listed:
+                    if not _sk_vp(rel, 6) or size > max_file:
+                        log(f"lewati berkas {path}/{rel}"); continue
+                    total += size; picked.append((rel, path + "/" + rel))
+            else:
+                # Catalog approved before v4.9.4 has no file list: one API tree
+                # call per repo, as before.
+                if s["repo"] not in trees:
+                    t = json.loads(gh(f"{gh_api}/repos/{s['owner']}/{s['name']}/git/trees/{s['commit']}?recursive=1", 8 << 20))
+                    trees[s["repo"]] = t.get("tree", []) if isinstance(t, dict) else []
+                entries = trees[s["repo"]]
+                files = [e for e in entries if isinstance(e, dict) and e.get("type") == "blob" and str(e.get("path", "")).startswith(path + "/")]
+                if not any(e.get("path") == path + "/SKILL.md" for e in files):
+                    log(f"lewati {s['repo']}::{path}: tidak ada SKILL.md di {s['commit'][:7]}"); continue
+                picked, total = [], 0
+                for e in files:
+                    rel = e["path"][len(path) + 1:]
+                    if e.get("mode") == "120000" or not _sk_vp(rel, 6) or int(e.get("size", 0)) > max_file:
+                        log(f"lewati berkas {e['path']}"); continue
+                    total += int(e.get("size", 0)); picked.append((rel, e["path"]))
             if len(picked) > max_files or total > max_total: die(f"ERR: skill {path} terlalu besar ({len(picked)} berkas, {total/1048576:.1f} MB; maks {max_files} berkas, {max_total/1048576:.0f} MB)")
             b = re.sub(r"[^a-z0-9-]+", "-", path.split("/")[-1].lower()).strip("-")[:40] or "skill"
             d = f"musetalk-{b}" if len(bases.get(b, ())) <= 1 else f"musetalk-{s['owner'].lower()}-{b}"
@@ -772,6 +807,24 @@ _SK_SEG = re.compile(r"^[A-Za-z0-9_-][A-Za-z0-9._-]*$")
 def _sk_paths(cat):
     return {c.get("path") for c in (cat if isinstance(cat, list) else []) if isinstance(c, dict) and isinstance(c.get("path"), str)}
 
+def _sk_lists(cat):
+    # v4.9.4: the web catalog carries each skill's file list ([relpath, bytes]),
+    # captured when Kyra approved the commit. Sync then downloads per file from
+    # raw.githubusercontent.com and never touches api.github.com, whose
+    # 60/hr unauthenticated limit agents sharing one cloud IP kept exhausting.
+    out = {}
+    for c in (cat if isinstance(cat, list) else []):
+        if not isinstance(c, dict) or not isinstance(c.get("path"), str): continue
+        lst = c.get("list")
+        if not isinstance(lst, list) or not lst: continue
+        items = []
+        for it in lst:
+            if (isinstance(it, list) and len(it) == 2 and isinstance(it[0], str)
+                    and isinstance(it[1], int) and it[1] >= 0):
+                items.append((it[0], it[1]))
+        if items: out[c["path"]] = items
+    return out
+
 def skill_sources(cfg):
     out, seen = [], set()
     for s in (cfg.get("sources") if isinstance(cfg.get("sources"), list) else []):
@@ -780,12 +833,12 @@ def skill_sources(cfg):
         m = _SK_REPO.match(repo)
         if not m or not _SK_SHA.match(commit) or repo.lower() in seen: continue
         seen.add(repo.lower())
-        out.append({"repo": repo, "owner": m.group(1), "name": m.group(2), "commit": commit, "paths": _sk_paths(s.get("catalog"))})
+        out.append({"repo": repo, "owner": m.group(1), "name": m.group(2), "commit": commit, "paths": _sk_paths(s.get("catalog")), "lists": _sk_lists(s.get("catalog"))})
     if not out:
         repo, commit = str(cfg.get("repo", "")), str(cfg.get("approvedCommit", ""))
         m = _SK_REPO.match(repo)
         if m and _SK_SHA.match(commit):
-            out.append({"repo": repo, "owner": m.group(1), "name": m.group(2), "commit": commit, "paths": _sk_paths(cfg.get("catalog"))})
+            out.append({"repo": repo, "owner": m.group(1), "name": m.group(2), "commit": commit, "paths": _sk_paths(cfg.get("catalog")), "lists": _sk_lists(cfg.get("catalog"))})
     return out
 
 def skill_assigned(cfg, name, sources):
@@ -869,19 +922,32 @@ def skill_sync(cfg, name, gh, gh_api, gh_raw, skills_dir, manifest_path, local_o
     try:
         trees = {}
         for s, path in got:
-            if s["repo"] not in trees:
-                t = json.loads(gh(f"{gh_api}/repos/{s['owner']}/{s['name']}/git/trees/{s['commit']}?recursive=1", 8 << 20))
-                trees[s["repo"]] = t.get("tree", []) if isinstance(t, dict) else []
-            entries = trees[s["repo"]]
-            files = [e for e in entries if isinstance(e, dict) and e.get("type") == "blob" and str(e.get("path", "")).startswith(path + "/")]
-            if not any(e.get("path") == path + "/SKILL.md" for e in files):
-                log(f"lewati {s['repo']}::{path}: tidak ada SKILL.md di {s['commit'][:7]}"); continue
-            picked, total = [], 0
-            for e in files:
-                rel = e["path"][len(path) + 1:]
-                if e.get("mode") == "120000" or not _sk_vp(rel, 6) or int(e.get("size", 0)) > max_file:
-                    log(f"lewati berkas {e['path']}"); continue
-                total += int(e.get("size", 0)); picked.append((rel, e["path"]))
+            listed = s.get("lists", {}).get(path)
+            if listed:
+                # Catalog file list from approval time: no api.github.com call.
+                if not any(rel == "SKILL.md" for rel, _sz in listed):
+                    log(f"lewati {s['repo']}::{path}: tidak ada SKILL.md di {s['commit'][:7]}"); continue
+                picked, total = [], 0
+                for rel, size in listed:
+                    if not _sk_vp(rel, 6) or size > max_file:
+                        log(f"lewati berkas {path}/{rel}"); continue
+                    total += size; picked.append((rel, path + "/" + rel))
+            else:
+                # Catalog approved before v4.9.4 has no file list: one API tree
+                # call per repo, as before.
+                if s["repo"] not in trees:
+                    t = json.loads(gh(f"{gh_api}/repos/{s['owner']}/{s['name']}/git/trees/{s['commit']}?recursive=1", 8 << 20))
+                    trees[s["repo"]] = t.get("tree", []) if isinstance(t, dict) else []
+                entries = trees[s["repo"]]
+                files = [e for e in entries if isinstance(e, dict) and e.get("type") == "blob" and str(e.get("path", "")).startswith(path + "/")]
+                if not any(e.get("path") == path + "/SKILL.md" for e in files):
+                    log(f"lewati {s['repo']}::{path}: tidak ada SKILL.md di {s['commit'][:7]}"); continue
+                picked, total = [], 0
+                for e in files:
+                    rel = e["path"][len(path) + 1:]
+                    if e.get("mode") == "120000" or not _sk_vp(rel, 6) or int(e.get("size", 0)) > max_file:
+                        log(f"lewati berkas {e['path']}"); continue
+                    total += int(e.get("size", 0)); picked.append((rel, e["path"]))
             if len(picked) > max_files or total > max_total: die(f"ERR: skill {path} terlalu besar ({len(picked)} berkas, {total/1048576:.1f} MB; maks {max_files} berkas, {max_total/1048576:.0f} MB)")
             b = re.sub(r"[^a-z0-9-]+", "-", path.split("/")[-1].lower()).strip("-")[:40] or "skill"
             d = f"musetalk-{b}" if len(bases.get(b, ())) <= 1 else f"musetalk-{s['owner'].lower()}-{b}"

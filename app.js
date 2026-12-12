@@ -2536,7 +2536,14 @@ async function fetchSkillsFromGitHub(settings) {
     const dir = entry.path.slice(0, -"/SKILL.md".length);
     if (!SKILL_PATH_RE.test(dir)) continue;
     const files = entries.filter((item) => item && item.type === "blob" && String(item.path).startsWith(`${dir}/`));
-    skills.push({ path: dir, files: files.length, bytes: files.reduce((sum, item) => sum + (Number(item.size) || 0), 0) });
+    // v4.9.4: keep the file list so agents can sync from
+    // raw.githubusercontent.com without api.github.com (60/hr unauthenticated
+    // limit, shared by every agent on the same cloud IP). Symlinks excluded.
+    const list = files.filter((item) => item.mode !== "120000")
+      .map((item) => [String(item.path).slice(dir.length + 1), Number(item.size) || 0])
+      .filter(([rel]) => rel && !rel.includes(".."))
+      .slice(0, 400);
+    skills.push({ path: dir, files: files.length, bytes: files.reduce((sum, item) => sum + (Number(item.size) || 0), 0), list });
     if (skills.length >= 50) break;
   }
   skills.sort((a, b) => a.path.localeCompare(b.path));
@@ -2833,7 +2840,8 @@ document.getElementById("skill-approve").addEventListener("click", async () => {
     name: String(skill.name || "").slice(0, 60),
     description: String(skill.description || "").slice(0, 300),
     files: Number(skill.files) || 0,
-    bytes: Number(skill.bytes) || 0
+    bytes: Number(skill.bytes) || 0,
+    list: Array.isArray(skill.list) ? skill.list.slice(0, 400) : []
   }));
   const approvedAt = new Date().toISOString();
   const source = { repo: view.repo, branch: view.branch, approvedCommit: view.sha, approvedAt, approvedBy: config.name, catalog };
