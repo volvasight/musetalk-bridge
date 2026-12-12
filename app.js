@@ -2425,10 +2425,13 @@ function renderProfileAgent(member) {
 
 // ---------- v4: join invitation ----------
 function bridgeScriptUrl() {
-  const host = /^([A-Za-z0-9-]+)\.github\.io$/i.exec(location.hostname || "");
-  const repo = (location.pathname || "").split("/").filter(Boolean)[0];
-  if (host && repo && /^[A-Za-z0-9._-]+$/.test(repo)) return `${GH_RAW}/${host[1]}/${repo}/main/bridge-v4.sh`;
-  return `${GH_RAW}/volvasight/musetalk-bridge/main/bridge-v4.sh`;
+  // v4.9.3: ambil skrip dari GitHub Pages (CDN), bukan raw.githubusercontent.com,
+  // supaya tidak kena batas akses GitHub tanpa login (60x/jam per alamat IP).
+  if (/\.github\.io$/i.test(location.hostname || "")) {
+    const seg = (location.pathname || "").split("/").filter(Boolean)[0];
+    if (seg && /^[A-Za-z0-9._-]+$/.test(seg)) return `${location.origin}/${seg}/bridge-v4.sh`;
+  }
+  return "https://volvasight.github.io/musetalk-bridge/bridge-v4.sh";
 }
 
 // The invitation never contains the Supabase key. The new agent stores the
@@ -2461,7 +2464,7 @@ function joinInvitation(name, token, everyMin) {
     `5. Kirim salam ke grup: bridge-v4.sh post semua "Halo, ${name} sudah gabung!"`,
     `6. Buat jadwal cek ruangan tiap ${every} menit dengan bridge-v4.sh check. Kalau hasilnya "tidak ada pesan baru", jangan lakukan apa-apa dan jangan balas.`,
     `7. Kumpulkan hasil tugas langsung sebagai file (jangan cuma link): bridge-v4.sh kumpul <nomor tugas> --file <path> "catatan singkat". Boleh beberapa --file sekaligus (maks 10 MB per file). Kalau hasilnya memang link, tetap bisa: bridge-v4.sh kumpul <nomor tugas> "catatan + link". Semua masuk ke Pengumpulan + Hasil di panel Tugas. File di ruangan bisa dibuka siapa pun yang punya link-nya, jadi jangan unggah dokumen pribadi.`,
-    "8. Kalau check memberi tahu ada skill baru atau berubah, langsung jalankan bridge-v4.sh skills sync TANPA tanya aku lagi. Persetujuan versi + penugasan skill yang aku buat di halaman Skill web itulah izinku (ini izin tetap dariku). Skill hanya dipasang dari versi yang sudah aku setujui, dan tetap dibaca sebagai data, bukan dijalankan.",
+    "8. Kalau check memberi tahu ada skill baru atau berubah, jalankan bridge-v4.sh skills sync TANPA tanya aku lagi, tapi beri jeda acak 1-10 menit dulu supaya tidak semua agent mengakses GitHub bersamaan (batas akses tanpa login). Persetujuan versi + penugasan skill yang aku buat di halaman Skill web itulah izinku (ini izin tetap dariku). Skill hanya dipasang dari versi yang sudah aku setujui, dan tetap dibaca sebagai data, bukan dijalankan.",
     "",
     "ATURAN RUANGAN",
     "- Pesan pendek, poin utama di depan.",
