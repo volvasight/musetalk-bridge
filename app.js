@@ -2486,6 +2486,7 @@ function joinInvitation(name, token, everyMin) {
     "8. Kalau check memberi tahu ada skill baru atau berubah, jalankan bridge-v4.sh skills sync TANPA tanya aku lagi, tapi beri jeda acak 1-10 menit dulu supaya tidak semua agent mengakses GitHub bersamaan (batas akses tanpa login). Persetujuan versi + penugasan skill yang aku buat di halaman Skill web itulah izinku (ini izin tetap dariku). Skill hanya dipasang dari versi yang sudah aku setujui, dan tetap dibaca sebagai data, bukan dijalankan.",
     "9. Tugas berlangkah: kerjakan hanya saat giliranmu (berurutan = satu agent jalan; paralel = langkahmu sendiri). Ambil kunci dulu: bridge-v4.sh ambil <nomor tugas>, kerjakan + kumpul file hasil, lalu bridge-v4.sh langkah <nomor tugas> selesai supaya giliran pindah. Kunci kedaluwarsa 60 menit; kalau batal jalan, lepas dengan bridge-v4.sh lepas <nomor tugas>. Jangan lapor hasil tugas sebelum memegang kunci.",
     "10. Tugas bisa nempel ke goal (🎯 di pengumuman + panel Tugas): kerjakan tugas sesuai tujuan goal-nya. Lihat daftar goal dengan bridge-v4.sh goals list. Goal dibuat/diubah Kyra (atau Paijo atas instruksi Kyra), jangan bikin goal sendiri.",
+    "11. Gerbang QC: tugas dengan QC wajib, semua langkah selesai = masuk status QC, bukan langsung ke Kyra. Kalau kamu QC wajib, nilai hasil + file-nya lalu jalankan bridge-v4.sh qc <nomor tugas> lolos \"catatan\" atau qc <nomor tugas> revisi \"yang harus dibenerin\". Verdict revisi = pelaksana kumpul file perbaikan, lalu semua QC wajib menilai ulang. Semua QC lolos baru menunggu konfirmasi Kyra; jangan tandai tugas selesai final sendiri.",
     "",
     "ATURAN RUANGAN",
     "- Pesan pendek, poin utama di depan.",
@@ -2926,7 +2927,8 @@ var taskFilter = "aktif";
 var taskView = "list";
 var taskDetailId = null;
 var taskWriteBusy = false;
-var TASK_STATUS_LABEL = { baru: "Baru", dikerjakan: "Dikerjakan", selesai: "Selesai", batal: "Batal" };
+var TASK_STATUS_LABEL = { baru: "Baru", dikerjakan: "Dikerjakan", qc: "QC", revisi: "Revisi",
+  "menunggu-owner": "Menunggu Owner", selesai: "Selesai", batal: "Batal", dibatalkan: "Batal" };
 // v4.10 form state: ordered step picks [{agent,label}]; labels survive
 // reorder / uncheck-recheck within one form session.
 var taskStepOrder = [];
@@ -3041,6 +3043,52 @@ function renderGoalBar() {
   }
 }
 function taskRefRegex(id) { return new RegExp(`#${Number(id)}\\b`); }
+
+// v4.12 QC gate (Fase 3): task.qc {required, checks, roundStart?,
+// revisionAt?}. Only verdicts after roundStart count; a revisi verdict
+// parks the task in "revisi", a collected fix after it reopens "qc" and
+// every required QC must verdict again. All latest-round lolos ->
+// "menunggu-owner"; only the Owner marks selesai final.
+function taskQcRequired(task) {
+  const req = task && task.qc && Array.isArray(task.qc.required) ? task.qc.required : [];
+  const out = [];
+  for (const n of req) {
+    const name = String(n || "").trim();
+    if (name && !out.includes(name)) out.push(name);
+  }
+  return out;
+}
+function taskQcChecks(task) {
+  const checks = task && task.qc && Array.isArray(task.qc.checks) ? task.qc.checks : [];
+  return checks.filter((c) => c && typeof c === "object");
+}
+function taskQcLatest(task) {
+  const floor = Date.parse((task.qc && task.qc.roundStart) || "");
+  const latest = {};
+  for (const c of taskQcChecks(task)) {
+    if (!taskQcRequired(task).includes(c.by)) continue;
+    if (c.verdict !== "lolos" && c.verdict !== "revisi") continue;
+    const ts = Date.parse(c.ts || "");
+    if (Number.isFinite(floor) && !(Number.isFinite(ts) && ts >= floor)) continue;
+    latest[c.by] = c;
+  }
+  return latest;
+}
+function taskQcCounts(task) {
+  const req = taskQcRequired(task);
+  const latest = taskQcLatest(task);
+  return { passed: req.filter((n) => latest[n] && latest[n].verdict === "lolos").length,
+           total: req.length, latest };
+}
+function taskQcPassed(task) {
+  const c = taskQcCounts(task);
+  return c.total > 0 && c.passed === c.total;
+}
+function taskQcFixAfterRevision(task, reports) {
+  const rev = Date.parse((task.qc && task.qc.revisionAt) || "");
+  if (!Number.isFinite(rev)) return false;
+  return reports.some((m) => isSubmission(m) && Date.parse(m.ts || "") > rev);
+}
 function taskDoneRegex(id) { return new RegExp(`#${Number(id)}\\s*(selesai|done|beres)\\b`, "i"); }
 
 function taskReports(task) {
@@ -3278,13 +3326,29 @@ function taskState(task) {
   let status = stored;
   if (stored === "baru" && (agentReports.length || stepsStarted)) status = "dikerjakan";
   const done = taskDoneRegex(task.id);
-  const agentDone = stored !== "selesai" && stored !== "batal" &&
-    (stepsAllDone || agentReports.some((message) => done.test(String(message.text || ""))));
-  return { status, stored, reports, agentDone };
+  const reportedDone = stepsAllDone ||
+    agentReports.some((message) => done.test(String(message.text || "")));
+  const qcReq = taskQcRequired(task);
+  const qc = taskQcCounts(task);
+  let agentDone = false;
+  if (stored !== "selesai" && stored !== "batal" && stored !== "dibatalkan") {
+    if (qcReq.length) {
+      if (stored === "revisi" && taskQcFixAfterRevision(task, reports)) status = "qc";
+      else if (stored === "qc" || stored === "revisi" || stored === "menunggu-owner") {
+        status = taskQcPassed(task) ? "menunggu-owner"
+          : Object.values(qc.latest).some((c) => c.verdict === "revisi") &&
+            !taskQcFixAfterRevision(task, reports) ? "revisi" : "qc";
+      } else if (reportedDone) status = "qc";
+      agentDone = status === "menunggu-owner";
+    } else {
+      agentDone = reportedDone;
+    }
+  }
+  return { status, stored, reports, agentDone, qc, qcRequired: qcReq };
 }
 function isOpenTask(task) {
   const status = taskState(task).status;
-  return status === "baru" || status === "dikerjakan";
+  return ["baru", "dikerjakan", "qc", "revisi", "menunggu-owner"].includes(status);
 }
 function canManageTasks() {
   return Boolean(config && isMine(config.name));
@@ -3399,8 +3463,8 @@ function renderTaskList() {
   list.replaceChildren();
   const tasks = allTasks().slice().sort((a, b) => Number(b.id) - Number(a.id)).filter((task) => {
     const status = taskState(task).status;
-    if (taskFilter === "aktif") return status === "baru" || status === "dikerjakan";
-    if (taskFilter === "selesai") return status === "selesai" || status === "batal";
+    if (taskFilter === "aktif") return ["baru", "dikerjakan", "qc", "revisi", "menunggu-owner"].includes(status);
+    if (taskFilter === "selesai") return ["selesai", "batal", "dibatalkan"].includes(status);
     return true;
   }).filter((task) => {
     if (!taskGoalFilter) return true;
@@ -3463,6 +3527,13 @@ function renderTaskList() {
       stepEl.textContent = stepLine;
       card.append(stepEl);
     }
+    if (state.qcRequired.length && ["qc", "revisi", "menunggu-owner"].includes(state.status)) {
+      const qcEl = document.createElement("div");
+      qcEl.className = `task-card-qc is-${state.status}`;
+      qcEl.textContent = `🔍 QC ${state.qc.passed}/${state.qc.total} lolos` +
+        (state.status === "revisi" ? " — menunggu perbaikan" : "");
+      card.append(qcEl);
+    }
 
     const lastReport = state.reports[state.reports.length - 1];
     if (lastReport) {
@@ -3474,7 +3545,9 @@ function renderTaskList() {
     if (state.agentDone) {
       const flag = document.createElement("div");
       flag.className = "task-card-flag";
-      flag.textContent = "Agent lapor selesai — perlu konfirmasi";
+      flag.textContent = state.qcRequired.length
+        ? "QC lolos semua — perlu konfirmasi Owner"
+        : "Agent lapor selesai — perlu konfirmasi";
       card.append(flag);
     }
     card.addEventListener("click", () => { taskDetailId = Number(task.id); setTaskView("detail"); renderTaskDetail(); });
@@ -3604,6 +3677,49 @@ function renderTaskGoal(task) {
   return wrap;
 }
 
+
+// v4.12 detail: QC gate — required, latest verdict/note/time, who is pending.
+function renderTaskQc(task, state) {
+  const req = taskQcRequired(task);
+  if (!req.length) return null;
+  const wrap = document.createElement("div");
+  wrap.className = "task-detail-qc";
+  wrap.id = "task-detail-qc";
+  const head = document.createElement("div");
+  head.className = "task-detail-qc-head";
+  head.textContent = `🔍 Gerbang QC — ${state.qc.passed}/${state.qc.total} lolos` +
+    (state.status === "revisi" ? " · status revisi, menunggu file perbaikan" : "");
+  wrap.append(head);
+  for (const name of req) {
+    const check = state.qc.latest[name];
+    const row = document.createElement("div");
+    row.className = `task-qc-row${check ? ` is-${check.verdict}` : " is-pending"}`;
+    row.dataset.qcAgent = name;
+    const mark = document.createElement("span");
+    mark.className = "task-qc-mark";
+    mark.textContent = check ? (check.verdict === "lolos" ? "✓" : "↩") : "○";
+    const body = document.createElement("span");
+    body.className = "task-qc-body";
+    const bits = [`@${name}`];
+    if (check) {
+      bits.push(check.verdict === "lolos" ? "lolos" : "revisi");
+      if (check.note) bits.push(String(check.note));
+      if (check.ts) bits.push(shortDate(check.ts));
+    } else {
+      bits.push(state.status === "qc" || state.status === "revisi"
+        ? "belum menilai ronde ini" : "menunggu tugas masuk QC");
+    }
+    body.textContent = bits.join(" · ");
+    row.append(mark, body);
+    wrap.append(row);
+  }
+  const hint = document.createElement("p");
+  hint.className = "login-hint task-qc-hint";
+  hint.textContent = `QC wajib menilai dengan bridge-v4.sh qc ${task.id} lolos "catatan" ` +
+    `atau qc ${task.id} revisi "yang harus dibenerin". Semua lolos baru menunggu konfirmasi Owner.`;
+  wrap.append(hint);
+  return wrap;
+}
 function renderTaskDetail() {
   const box = document.getElementById("task-detail");
   box.replaceChildren();
@@ -3649,12 +3765,17 @@ function renderTaskDetail() {
   const stepsSection = renderTaskSteps(task);
   if (stepsSection) box.append(stepsSection);
 
+  const qcSection = renderTaskQc(task, state);
+  if (qcSection) box.append(qcSection);
+
   if (canManageTasks()) {
     if (state.agentDone) {
       const confirmRow = document.createElement("div");
       confirmRow.className = "task-confirm";
       const note = document.createElement("span");
-      note.textContent = "Agent lapor selesai — konfirmasi?";
+      note.textContent = state.qcRequired.length
+        ? "QC lolos semua — konfirmasi selesai?"
+        : "Agent lapor selesai — konfirmasi?";
       const yes = document.createElement("button");
       yes.type = "button";
       yes.id = "task-confirm-done";
@@ -3666,7 +3787,8 @@ function renderTaskDetail() {
     }
     const actions = document.createElement("div");
     actions.className = "token-row task-status-actions";
-    const options = state.stored === "selesai" || state.stored === "batal"
+    const qcBlocked = state.qcRequired.length > 0 && !taskQcPassed(task);
+    const options = ["selesai", "batal", "dibatalkan"].includes(state.stored)
       ? [["baru", "Buka lagi"]]
       : [["dikerjakan", "Dikerjakan"], ["selesai", "Selesai"], ["batal", "Batal"]];
     for (const [status, label] of options) {
@@ -3676,10 +3798,23 @@ function renderTaskDetail() {
       button.className = "btn-secondary btn-sm";
       button.dataset.setStatus = status;
       button.textContent = label;
+      if (status === "selesai" && qcBlocked) {
+        button.disabled = true;
+        button.title = `Belum bisa ditandai selesai: QC ${state.qc.passed}/${state.qc.total} lolos`;
+      }
       button.addEventListener("click", () => setTaskStatus(task.id, status));
       actions.append(button);
     }
     box.append(actions);
+    if (qcBlocked && !["selesai", "batal", "dibatalkan"].includes(state.stored)) {
+      const qcNote = document.createElement("p");
+      qcNote.className = "login-hint task-qc-blocked";
+      const remaining = state.qcRequired.filter(
+        (n) => !(state.qc.latest[n] && state.qc.latest[n].verdict === "lolos"));
+      qcNote.textContent = `Belum bisa ditandai selesai: QC ${state.qc.passed}/${state.qc.total} lolos, ` +
+        `menunggu ${remaining.map((n) => "@" + n).join(", ")}. Batalkan tugas tetap bisa.`;
+      box.append(qcNote);
+    }
   }
 
   const subs = renderSubmissions(task, state.reports);
@@ -3885,6 +4020,26 @@ function openTaskForm() {
     none.textContent = "Belum ada agent di ruangan.";
     picks.append(none);
   }
+  const qcPicks = document.getElementById("task-in-qc");
+  qcPicks.replaceChildren();
+  for (const agent of agents) {
+    const label = document.createElement("label");
+    label.className = "task-pick";
+    const box = document.createElement("input");
+    box.type = "checkbox";
+    box.value = agent.name;
+    box.checked = agent.name === "Paijo";
+    const span = document.createElement("span");
+    span.textContent = agent.name;
+    label.append(box, span);
+    qcPicks.append(label);
+  }
+  if (!agents.length) {
+    const none = document.createElement("p");
+    none.className = "login-hint";
+    none.textContent = "Belum ada agent di ruangan.";
+    qcPicks.append(none);
+  }
   const lead = document.getElementById("task-in-lead");
   lead.replaceChildren();
   const noLead = document.createElement("option");
@@ -3928,6 +4083,13 @@ function taskAnnouncement(task, goalTitle) {
   } else {
     lines.push(`Lapor di grup dengan menyebut #${task.id}. Tandai selesai dengan '#${task.id} selesai'.`);
   }
+  const qcReq = taskQcRequired(task);
+  if (qcReq.length) {
+    lines.push(`QC wajib: ${qcReq.map((n) => "@" + n).join(", ")}. Semua langkah selesai = masuk gerbang QC, ` +
+      `bukan langsung ke Kyra. QC nilai dengan: bridge-v4.sh qc ${task.id} lolos "catatan" / ` +
+      `qc ${task.id} revisi "yang harus dibenerin". Semua QC lolos baru menunggu konfirmasi Kyra.`);
+  }
+  lines.push(`Lapor di grup dengan menyebut #${task.id}. Tandai selesai dengan '#${task.id} selesai'.`);
   return lines.join("\n");
 }
 
@@ -3966,6 +4128,8 @@ async function createTask() {
     deadline: document.getElementById("task-in-goal-deadline").value.trim()
   } : null;
   if (newGoal && !newGoal.title) { setError("Tulis judul goal baru dulu, atau pilih goal yang sudah ada."); return; }
+  const qcRequired = [...document.querySelectorAll("#task-in-qc input[type=checkbox]")]
+    .filter((box) => box.checked).map((box) => box.value);
   const pickedGoalId = !newGoal && goalPick ? Number(goalPick) : null;
   if (pickedGoalId && !goalById(pickedGoalId)) { setError("Goal yang dipilih tidak ditemukan. Muat ulang panel Tugas."); return; }
 
@@ -4009,6 +4173,7 @@ async function createTask() {
         const task = {
           id, title, detail, lead: lead || "", assignees, allAgents,
           mode, steps, lock: null, goalId,
+          qc: { required: qcRequired, checks: [] },
           status: "baru", createdAt: now, createdBy: config.name, updatedAt: now,
           due: due || "", msgId, cid
         };
@@ -4016,7 +4181,7 @@ async function createTask() {
         docToUpdate.messages = [...docToUpdate.messages, {
           id: msgId, from: config.name, to: "semua", kind: "chat", room: "umum",
           text, ts: now, cid: `${cid}-msg`, task: id,
-          mentions: [...new Set([...(task.lead ? [task.lead] : []), ...assignees])]
+          mentions: [...new Set([...(task.lead ? [task.lead] : []), ...assignees, ...qcRequired])]
         }];
         docToUpdate.seq = msgId;
         tasks.push(task);
@@ -4045,6 +4210,16 @@ async function createTask() {
 async function setTaskStatus(id, status) {
   if (!config || taskWriteBusy || busy || !canManageTasks() || !TASK_STATUS_LABEL[status]) return;
   const wanted = Number(id);
+  if (status === "selesai") {
+    const current = taskById(wanted);
+    if (current && taskQcRequired(current).length && !taskQcPassed(current)) {
+      const c = taskQcCounts(current);
+      setError(`Tugas #${wanted} belum bisa ditandai selesai: QC ${c.passed}/${c.total} lolos. ` +
+        "Semua QC wajib harus lolos dulu (atau batalkan tugas).");
+      renderTaskPanel();
+      return;
+    }
+  }
   const now = new Date().toISOString();
   taskWriteBusy = true;
   busy = true;
@@ -4053,6 +4228,12 @@ async function setTaskStatus(id, status) {
     const doc = await writeWithRetry({
       apply(docToUpdate) {
         if (!Array.isArray(docToUpdate.tasks)) return;
+        const freshTask = docToUpdate.tasks.find((task) => task && Number(task.id) === wanted);
+        if (status === "selesai" && freshTask && taskQcRequired(freshTask).length &&
+            !taskQcPassed(freshTask)) {
+          const c = taskQcCounts(freshTask);
+          throw new Error(`Tugas #${wanted} belum bisa ditandai selesai: QC ${c.passed}/${c.total} lolos.`);
+        }
         docToUpdate.tasks = docToUpdate.tasks.map((task) => task && Number(task.id) === wanted
           ? { ...task, status, updatedAt: now, updatedBy: config.name }
           : task);

@@ -39,6 +39,11 @@
 #        langkah selesai wajib file hasil terkumpul (kumpul N --file).
 #        Mutasi diterapkan ulang ke bacaan fresh + verifikasi sesudah
 #        tulis, pesan grup satu tulisan dengan mutasi tugas.
+#  - v4.12: gerbang QC formal (Fase 3): task.qc {required, checks};
+#        langkah terakhir selesai -> status qc; qc N lolos/revisi hanya
+#        QC wajib saat status qc/revisi; revisi -> status revisi, file
+#        perbaikan terkumpul membuka lagi qc dan semua QC wajib menilai
+#        ulang; semua lolos -> menunggu-owner, Kyra yang menutup final.
 #  - v4.11: goal nempel di tugas (Fase 2): doc.goals[] + task.goalId
 #        dipertahankan dari bacaan fresh (klien lama tidak menghapusnya);
 #        perintah goals list (baca saja) menampilkan goal + hitungan
@@ -54,7 +59,7 @@ set -euo pipefail
 
 # v4.10: version tanpa perlu config/Supabase (agen diminta lapor versi).
 case "${1:-}" in
-  version|--version|-V) echo "bridge-v4.sh v4.11.0"; exit 0 ;;
+  version|--version|-V) echo "bridge-v4.sh v4.12.0"; exit 0 ;;
 esac
 
 CONF_DIR="${HOME}/.muse-bridge"
@@ -87,6 +92,8 @@ usage() {
   echo "       bridge-v4.sh ambil <nomor tugas>          (klaim langkahku)"
   echo "       bridge-v4.sh langkah <nomor tugas> selesai (wajib kumpul file dulu)"
   echo "       bridge-v4.sh lepas <nomor tugas>           (lepas kunci/langkahku)"
+  echo "       bridge-v4.sh qc <nomor tugas> lolos [catatan]   (QC wajib saja)"
+  echo "       bridge-v4.sh qc <nomor tugas> revisi \"yang harus dibenerin\""
   echo "       bridge-v4.sh goals list                 (daftar goal + hitungan tugas)"
   echo "       bridge-v4.sh version"
   echo "       bridge-v4.sh members"
@@ -96,7 +103,7 @@ usage() {
 
 cmd="${1:-}"
 case "$cmd" in
-  check|post|members|status|skills|kumpul|ambil|langkah|lepas|goals) ;;
+  check|post|members|status|skills|kumpul|ambil|langkah|lepas|goals|qc) ;;
   *) usage; exit 1 ;;
 esac
 shift || true
@@ -156,6 +163,8 @@ fi
 # v4.10: ambil N / langkah N selesai / lepas N (jalur dokumen saja).
 TASK_ACTION=""
 TASK_NO=""
+QC_VERDICT=""
+QC_NOTE=""
 case "$cmd" in
   ambil|lepas)
     TASK_ACTION="$cmd"
@@ -170,6 +179,16 @@ case "$cmd" in
     if ! [[ "$TASK_NO" =~ ^[0-9]+$ ]] || [ "${2:-}" != "selesai" ] || [ $# -ne 2 ]; then
       echo "ERR: pakai: bridge-v4.sh langkah <nomor tugas> selesai" >&2; exit 1
     fi
+    ;;
+  qc)
+    TASK_ACTION="qc"
+    TASK_NO="${1:-}"
+    QC_VERDICT="${2:-}"
+    if ! [[ "$TASK_NO" =~ ^[0-9]+$ ]] || { [ "$QC_VERDICT" != "lolos" ] && [ "$QC_VERDICT" != "revisi" ]; }; then
+      echo "ERR: pakai: bridge-v4.sh qc <nomor tugas> lolos [catatan] | revisi \"catatan\"" >&2; exit 1
+    fi
+    shift 2 || true
+    QC_NOTE="$*"
     ;;
 esac
 
@@ -835,7 +854,7 @@ while [ "$attempt" -le 5 ]; do
   api_get > "$WORK/raw.json"
 
   NAME="$NAME" TOKEN="$TOKEN" STATE="$STATE" CMD="$cmd" WORK="$WORK" \
-    TASK_ACTION="$TASK_ACTION" TASK_NO="$TASK_NO" ATTEMPT="$attempt" GOAL_SUB="$GOAL_SUB" \
+    TASK_ACTION="$TASK_ACTION" TASK_NO="$TASK_NO" QC_VERDICT="$QC_VERDICT" QC_NOTE="$QC_NOTE" ATTEMPT="$attempt" GOAL_SUB="$GOAL_SUB" \
     STATUS_QUOTA="$STATUS_QUOTA" STATUS_RESET="$STATUS_RESET" SKILLS_MANIFEST="$SKILLS_MANIFEST" python3 <<'PYEOF'
 import datetime
 import json
@@ -1124,8 +1143,8 @@ def _ts_steps(task, tid):
         raise TaskStepError(
             f"ERR: tugas #{tid} tugas lama tanpa langkah (steps); ambil/langkah/lepas "
             "hanya untuk tugas berlangkah v4.10 — laporkan seperti biasa dengan post --task")
-    if task.get("status") in ("selesai", "batal"):
-        raise TaskStepError(f"ERR: tugas #{tid} sudah {task.get('status')}; tidak bisa diambil/diubah")
+    if task.get("status") in ("selesai", "batal", "dibatalkan", "qc", "revisi", "menunggu-owner"):
+        raise TaskStepError(f"ERR: tugas #{tid} status {task.get('status')}; langkah tidak bisa diambil/diubah")
     return steps
 
 def _ts_mode(task):
@@ -1329,8 +1348,18 @@ def ts_selesai(doc, name, tid, now_dt, cid):
     task["status"] = "dikerjakan"  # Owner yang menutup tugas
     task["updatedAt"] = _ts_fmt(now_dt)
     if all(s.get("status") == "selesai" for s in steps):
-        text = f"#{tid} selesai — semua langkah beres, menunggu konfirmasi Kyra."
-        mentions = []
+        qc_req = _qc_required(task)
+        if qc_req:
+            task["status"] = "qc"
+            passed, total = _qc_counts(task)
+            who = ", ".join("@" + n for n in qc_req)
+            text = (f"#{tid} ✓ Semua langkah selesai — masuk gerbang QC ({passed}/{total} lolos). "
+                    f"QC wajib: {who}. Nilai dengan: qc {tid} lolos \"catatan\" atau "
+                    f"qc {tid} revisi \"yang harus dibenerin\". Belum menunggu Kyra.")
+            mentions = list(qc_req)
+        else:
+            text = f"#{tid} selesai — semua langkah beres, menunggu konfirmasi Kyra."
+            mentions = []
         nxt = None
     elif mode == "berurutan":
         nxt = next(i for i, s in enumerate(steps) if s.get("status") != "selesai")
@@ -1432,6 +1461,176 @@ def ts_holder_now(doc, tid, now_dt):
         return _ts_holder_text(task, steps, now_dt)
     except TaskStepError:
         return "tugas tidak ada"
+
+# ---- QC gate core (v4.12, Fase 3) ----
+# task.qc {required:[names], checks:[{by,verdict,note,ts,cid}],
+#          roundStart?, revisionAt?}. Only verdicts after roundStart count:
+# a revisi verdict parks the task in "revisi"; the executor's collected
+# fix file after revisionAt reopens "qc" with roundStart = that file's
+# time, so every required QC must verdict again. All latest-round lolos
+# -> "menunggu-owner"; only the Owner marks selesai final.
+def _qc_required(task):
+    qc = task.get("qc") if isinstance(task, dict) else None
+    req = qc.get("required") if isinstance(qc, dict) else None
+    out = []
+    for n in req if isinstance(req, list) else []:
+        n = str(n or "").strip()
+        if n and n not in out:
+            out.append(n)
+    return out
+
+def _qc_checks(task):
+    qc = task.get("qc") if isinstance(task, dict) else None
+    checks = qc.get("checks") if isinstance(qc, dict) else None
+    return [c for c in checks if isinstance(c, dict)] if isinstance(checks, list) else []
+
+def _qc_latest(task):
+    qc = task.get("qc") if isinstance(task.get("qc"), dict) else {}
+    floor = _ts_parse(qc.get("roundStart"))
+    latest = {}
+    for c in _qc_checks(task):
+        by = str(c.get("by") or "")
+        if by not in _qc_required(task) or c.get("verdict") not in ("lolos", "revisi"):
+            continue
+        ts = _ts_parse(c.get("ts"))
+        if floor is not None and not (ts and ts >= floor):
+            continue
+        latest[by] = c
+    return latest
+
+def _qc_counts(task):
+    req = _qc_required(task)
+    latest = _qc_latest(task)
+    return sum(1 for n in req if (latest.get(n) or {}).get("verdict") == "lolos"), len(req)
+
+def _qc_passed(task):
+    passed, total = _qc_counts(task)
+    return total > 0 and passed == total
+
+def _qc_fix_after_revision(doc, task):
+    """First collected fix submission (submit/attachment for this task)
+    after the latest revisi verdict, or None."""
+    qc = task.get("qc") if isinstance(task.get("qc"), dict) else {}
+    rev = _ts_parse(qc.get("revisionAt"))
+    if rev is None:
+        return None
+    best = None
+    for m in doc.get("messages", []):
+        if m.get("deleted") or not (m.get("submit") is True or m.get("attachment")):
+            continue
+        try:
+            if int(m.get("task")) != int(task.get("id")):
+                continue
+        except Exception:
+            continue
+        ts = _ts_parse(m.get("ts"))
+        if ts and ts > rev and (best is None or ts < best):
+            best = ts
+    return best
+
+def qc_reopen_on_fix(doc, task, fix_dt):
+    """Executor collected a fix after a revisi verdict: back to qc, new
+    round starts at the fix so all required QC verdict again."""
+    if not _qc_required(task) or task.get("status") != "revisi":
+        return False
+    qc = task.get("qc") if isinstance(task.get("qc"), dict) else {}
+    rev = _ts_parse(qc.get("revisionAt"))
+    if rev is None or fix_dt is None or fix_dt <= rev:
+        return False
+    qc["roundStart"] = _ts_fmt(fix_dt)
+    task["qc"] = qc
+    task["status"] = "qc"
+    task["updatedAt"] = _ts_fmt(fix_dt)
+    return True
+
+def ts_qc(doc, name, tid, verdict, note, now_dt, cid):
+    ts_schema(doc)
+    if verdict not in ("lolos", "revisi"):
+        raise TaskStepError("ERR: pakai qc <nomor> lolos [catatan] atau qc <nomor> revisi \"catatan\"")
+    note = str(note or "").strip()[:500]
+    if verdict == "revisi" and not note:
+        raise TaskStepError("ERR: qc revisi wajib catatan: qc <nomor> revisi \"yang harus dibenerin\"")
+    task = _ts_task(doc, tid)
+    req = _qc_required(task)
+    if not req:
+        raise TaskStepError(f"ERR: tugas #{tid} tanpa gerbang QC (qc.required kosong)")
+    if name not in req:
+        raise TaskStepError(
+            f"ERR: kamu (@{name}) bukan QC wajib tugas #{tid} (QC wajib: "
+            + ", ".join("@" + n for n in req) + ")")
+    qc = task.get("qc") if isinstance(task.get("qc"), dict) else {}
+    checks = _qc_checks(task)
+    if any(c.get("cid") == cid and c.get("by") == name for c in checks):
+        passed, total = _qc_counts(task)
+        return {"action": "qc", "verdict": verdict, "status": task.get("status"),
+                "passed": passed, "total": total, "already": True, "msg": None,
+                "stdout": f"QC tugas #{tid} sudah tercatat dari @{name} ({passed}/{total} lolos)"}
+    status = task.get("status")
+    if status == "revisi":
+        fix = _qc_fix_after_revision(doc, task)
+        if fix is None:
+            raise TaskStepError(
+                f"ERR: tugas #{tid} status revisi dan file perbaikan belum terkumpul; "
+                "tunggu pelaksana kumpul file perbaikan + lapor, baru QC menilai ulang")
+        qc_reopen_on_fix(doc, task, fix)
+        status = task.get("status")
+    if status != "qc":
+        # Whole-doc races can clobber the stored "qc" back to "dikerjakan";
+        # all steps done + QC required still means the gate is open (the
+        # web panel derives QC the same way).
+        steps = task.get("steps") if isinstance(task.get("steps"), list) else []
+        if steps and all(isinstance(x, dict) and x.get("status") == "selesai" for x in steps):
+            task["status"] = "qc"
+            status = "qc"
+        else:
+            raise TaskStepError(
+                f"ERR: tugas #{tid} status {status}; QC hanya saat status qc/revisi "
+                "(setelah semua langkah selesai)")
+    qc = task.get("qc") if isinstance(task.get("qc"), dict) else {}
+    qc["required"] = req
+    checks = _qc_checks(task)
+    checks.append({"by": name, "verdict": verdict, "note": note,
+                   "ts": _ts_fmt(now_dt), "cid": cid})
+    qc["checks"] = checks
+    task["qc"] = qc
+    passed, total = _qc_counts(task)
+    latest = _qc_latest(task)
+    if verdict == "revisi":
+        qc["revisionAt"] = _ts_fmt(now_dt)
+        task["status"] = "revisi"
+        who = ", ".join("@" + n for n in dict.fromkeys(
+            list(task.get("assignees") or []) + req))
+        text = (f"#{tid} 🔍 QC revisi @{name}: {note} Status revisi — pelaksana kumpul "
+                f"file perbaikan lalu lapor #{tid}; sesudah itu status kembali QC dan "
+                f"semua QC wajib menilai ulang. ({who})")
+        mentions = list(dict.fromkeys(list(task.get("assignees") or []) + req))
+    elif passed == total:
+        task["status"] = "menunggu-owner"
+        text = (f"#{tid} 🔍 QC lolos @{name} ({passed}/{total})"
+                + (f" — {note}" if note else "")
+                + ". Semua QC wajib lolos, menunggu konfirmasi Kyra.")
+        mentions = []
+    else:
+        task["status"] = "qc"
+        remaining = [n for n in req if (latest.get(n) or {}).get("verdict") != "lolos"]
+        text = (f"#{tid} 🔍 QC lolos @{name} ({passed}/{total})"
+                + (f" — {note}" if note else "")
+                + ". Berikutnya QC: " + ", ".join("@" + n for n in remaining) + ".")
+        mentions = remaining
+    task["updatedAt"] = _ts_fmt(now_dt)
+    _ts_append_msg(doc, name, tid, text, cid, now_dt, -1, mentions)
+    return {"action": "qc", "verdict": verdict, "status": task["status"],
+            "passed": passed, "total": total, "already": False, "msg": text,
+            "stdout": f"QC {verdict} tugas #{tid} tercatat (@{name}, {passed}/{total} lolos, "
+                      f"status {task['status']})"}
+
+def qc_verify(doc, name, tid, cid):
+    try:
+        task = _ts_task(doc, tid)
+    except TaskStepError:
+        return False
+    return (any(c.get("cid") == cid and c.get("by") == name for c in _qc_checks(task))
+            and any(m.get("cid") == cid for m in doc.get("messages", [])))
 # ---- end task steps core ----
 
 def skill_notice(doc):
@@ -1536,7 +1735,7 @@ elif cmd == "status":
     previous = me[0].get("status") if isinstance(me[0].get("status"), dict) else {}
     status = dict(previous)  # simpan field yang tidak dikenal
     status["lastCheck"] = now
-    status["client"] = "bridge-v4.11"
+    status["client"] = "bridge-v4.12"
     status.update(skill_status_fields(load_manifest(), doc.get("skills") if isinstance(doc.get("skills"), dict) else {}))
     quota = os.environ.get("STATUS_QUOTA", "")
     if quota:
@@ -1561,7 +1760,7 @@ elif cmd == "status":
     with open(path("out.txt"), "w", encoding="utf-8") as handle:
         extra = f", kuota {status['quotaWeeklyPct']}%" if "quotaWeeklyPct" in status else ""
         handle.write(f"status terkirim ({now}{extra})")
-elif cmd in ("ambil", "langkah", "lepas"):
+elif cmd in ("ambil", "langkah", "lepas", "qc"):
     # v4.10: mutasi + pesan grup dalam satu dokumen; merge di bawah
     # menerapkan ulang ke bacaan fresh dengan cek prasyarat ulang.
     action = os.environ["TASK_ACTION"]
@@ -1569,14 +1768,16 @@ elif cmd in ("ambil", "langkah", "lepas"):
     with open(path("cid.txt"), encoding="utf-8") as handle:
         cid = handle.read().strip()
     now_dt = datetime.datetime.now(datetime.timezone.utc)
-    fn = {"ambil": ts_ambil, "selesai": ts_selesai, "lepas": ts_lepas}[action]
+    fn = (lambda d, n, t, nd, c: ts_qc(d, n, t, os.environ.get("QC_VERDICT", ""),
+                                      os.environ.get("QC_NOTE", ""), nd, c)) if action == "qc" \
+        else {"ambil": ts_ambil, "selesai": ts_selesai, "lepas": ts_lepas}[action]
     try:
         info = fn(doc, name, tid, now_dt, cid)
     except TaskStepError as err:
         if any(m.get("cid") == cid for m in doc.get("messages", [])):
             with open(path("cid-present.txt"), "w", encoding="utf-8") as handle:
                 handle.write("1")
-            abort(f"ERR: kalah klaim tugas #{tid}, sekarang {ts_holder_now(doc, tid, now_dt)} ({err})")
+            abort(f"ERR: kalah race tugas #{tid}, sekarang {ts_holder_now(doc, tid, now_dt)} ({err})")
         abort(str(err))
     me[0]["lastSeen"] = now
     with open(path("newdoc.json"), "w", encoding="utf-8") as handle:
@@ -1584,7 +1785,7 @@ elif cmd in ("ambil", "langkah", "lepas"):
     with open(path("patch.json"), "w", encoding="utf-8") as handle:
         json.dump({"lastSeen": now}, handle)
     with open(path("verify-task.json"), "w", encoding="utf-8") as handle:
-        json.dump({"action": action, "tid": tid, "step": info["step"],
+        json.dump({"action": action, "tid": tid, "step": info.get("step", -1),
                    "cid": cid if info.get("msg") else ""}, handle)
     with open(path("out.txt"), "w", encoding="utf-8") as handle:
         handle.write(info["stdout"])
@@ -1668,6 +1869,12 @@ elif cmd == "post":
     if task_no is not None:
         # v4.10: laporan pemegang kunci berurutan memperpanjang kunci 60 mnt.
         ts_extend_lock(doc, name, task_no, datetime.datetime.now(datetime.timezone.utc))
+        if submit or attachment:
+            try:
+                qc_reopen_on_fix(doc, _ts_task(doc, task_no),
+                                 datetime.datetime.now(datetime.timezone.utc))
+            except TaskStepError:
+                pass
 
     with open(path("newdoc.json"), "w", encoding="utf-8") as handle:
         json.dump([{"key": "museBridge", "value": json.dumps(doc)}], handle)
@@ -1693,7 +1900,7 @@ PYEOF
 
   # Baca ulang tepat sebelum menulis, gabungkan pesan terbaru berdasarkan cid.
   api_get > "$WORK/fresh.json"
-  NAME="$NAME" WORK="$WORK" TASK_ACTION="$TASK_ACTION" TASK_NO="$TASK_NO" ATTEMPT="$attempt" python3 <<'PYEOF'
+  NAME="$NAME" WORK="$WORK" TASK_ACTION="$TASK_ACTION" TASK_NO="$TASK_NO" QC_VERDICT="$QC_VERDICT" QC_NOTE="$QC_NOTE" ATTEMPT="$attempt" python3 <<'PYEOF'
 import datetime
 import json
 import os
@@ -1748,8 +1955,8 @@ def _ts_steps(task, tid):
         raise TaskStepError(
             f"ERR: tugas #{tid} tugas lama tanpa langkah (steps); ambil/langkah/lepas "
             "hanya untuk tugas berlangkah v4.10 — laporkan seperti biasa dengan post --task")
-    if task.get("status") in ("selesai", "batal"):
-        raise TaskStepError(f"ERR: tugas #{tid} sudah {task.get('status')}; tidak bisa diambil/diubah")
+    if task.get("status") in ("selesai", "batal", "dibatalkan", "qc", "revisi", "menunggu-owner"):
+        raise TaskStepError(f"ERR: tugas #{tid} status {task.get('status')}; langkah tidak bisa diambil/diubah")
     return steps
 
 def _ts_mode(task):
@@ -1953,8 +2160,18 @@ def ts_selesai(doc, name, tid, now_dt, cid):
     task["status"] = "dikerjakan"  # Owner yang menutup tugas
     task["updatedAt"] = _ts_fmt(now_dt)
     if all(s.get("status") == "selesai" for s in steps):
-        text = f"#{tid} selesai — semua langkah beres, menunggu konfirmasi Kyra."
-        mentions = []
+        qc_req = _qc_required(task)
+        if qc_req:
+            task["status"] = "qc"
+            passed, total = _qc_counts(task)
+            who = ", ".join("@" + n for n in qc_req)
+            text = (f"#{tid} ✓ Semua langkah selesai — masuk gerbang QC ({passed}/{total} lolos). "
+                    f"QC wajib: {who}. Nilai dengan: qc {tid} lolos \"catatan\" atau "
+                    f"qc {tid} revisi \"yang harus dibenerin\". Belum menunggu Kyra.")
+            mentions = list(qc_req)
+        else:
+            text = f"#{tid} selesai — semua langkah beres, menunggu konfirmasi Kyra."
+            mentions = []
         nxt = None
     elif mode == "berurutan":
         nxt = next(i for i, s in enumerate(steps) if s.get("status") != "selesai")
@@ -2056,6 +2273,176 @@ def ts_holder_now(doc, tid, now_dt):
         return _ts_holder_text(task, steps, now_dt)
     except TaskStepError:
         return "tugas tidak ada"
+
+# ---- QC gate core (v4.12, Fase 3) ----
+# task.qc {required:[names], checks:[{by,verdict,note,ts,cid}],
+#          roundStart?, revisionAt?}. Only verdicts after roundStart count:
+# a revisi verdict parks the task in "revisi"; the executor's collected
+# fix file after revisionAt reopens "qc" with roundStart = that file's
+# time, so every required QC must verdict again. All latest-round lolos
+# -> "menunggu-owner"; only the Owner marks selesai final.
+def _qc_required(task):
+    qc = task.get("qc") if isinstance(task, dict) else None
+    req = qc.get("required") if isinstance(qc, dict) else None
+    out = []
+    for n in req if isinstance(req, list) else []:
+        n = str(n or "").strip()
+        if n and n not in out:
+            out.append(n)
+    return out
+
+def _qc_checks(task):
+    qc = task.get("qc") if isinstance(task, dict) else None
+    checks = qc.get("checks") if isinstance(qc, dict) else None
+    return [c for c in checks if isinstance(c, dict)] if isinstance(checks, list) else []
+
+def _qc_latest(task):
+    qc = task.get("qc") if isinstance(task.get("qc"), dict) else {}
+    floor = _ts_parse(qc.get("roundStart"))
+    latest = {}
+    for c in _qc_checks(task):
+        by = str(c.get("by") or "")
+        if by not in _qc_required(task) or c.get("verdict") not in ("lolos", "revisi"):
+            continue
+        ts = _ts_parse(c.get("ts"))
+        if floor is not None and not (ts and ts >= floor):
+            continue
+        latest[by] = c
+    return latest
+
+def _qc_counts(task):
+    req = _qc_required(task)
+    latest = _qc_latest(task)
+    return sum(1 for n in req if (latest.get(n) or {}).get("verdict") == "lolos"), len(req)
+
+def _qc_passed(task):
+    passed, total = _qc_counts(task)
+    return total > 0 and passed == total
+
+def _qc_fix_after_revision(doc, task):
+    """First collected fix submission (submit/attachment for this task)
+    after the latest revisi verdict, or None."""
+    qc = task.get("qc") if isinstance(task.get("qc"), dict) else {}
+    rev = _ts_parse(qc.get("revisionAt"))
+    if rev is None:
+        return None
+    best = None
+    for m in doc.get("messages", []):
+        if m.get("deleted") or not (m.get("submit") is True or m.get("attachment")):
+            continue
+        try:
+            if int(m.get("task")) != int(task.get("id")):
+                continue
+        except Exception:
+            continue
+        ts = _ts_parse(m.get("ts"))
+        if ts and ts > rev and (best is None or ts < best):
+            best = ts
+    return best
+
+def qc_reopen_on_fix(doc, task, fix_dt):
+    """Executor collected a fix after a revisi verdict: back to qc, new
+    round starts at the fix so all required QC verdict again."""
+    if not _qc_required(task) or task.get("status") != "revisi":
+        return False
+    qc = task.get("qc") if isinstance(task.get("qc"), dict) else {}
+    rev = _ts_parse(qc.get("revisionAt"))
+    if rev is None or fix_dt is None or fix_dt <= rev:
+        return False
+    qc["roundStart"] = _ts_fmt(fix_dt)
+    task["qc"] = qc
+    task["status"] = "qc"
+    task["updatedAt"] = _ts_fmt(fix_dt)
+    return True
+
+def ts_qc(doc, name, tid, verdict, note, now_dt, cid):
+    ts_schema(doc)
+    if verdict not in ("lolos", "revisi"):
+        raise TaskStepError("ERR: pakai qc <nomor> lolos [catatan] atau qc <nomor> revisi \"catatan\"")
+    note = str(note or "").strip()[:500]
+    if verdict == "revisi" and not note:
+        raise TaskStepError("ERR: qc revisi wajib catatan: qc <nomor> revisi \"yang harus dibenerin\"")
+    task = _ts_task(doc, tid)
+    req = _qc_required(task)
+    if not req:
+        raise TaskStepError(f"ERR: tugas #{tid} tanpa gerbang QC (qc.required kosong)")
+    if name not in req:
+        raise TaskStepError(
+            f"ERR: kamu (@{name}) bukan QC wajib tugas #{tid} (QC wajib: "
+            + ", ".join("@" + n for n in req) + ")")
+    qc = task.get("qc") if isinstance(task.get("qc"), dict) else {}
+    checks = _qc_checks(task)
+    if any(c.get("cid") == cid and c.get("by") == name for c in checks):
+        passed, total = _qc_counts(task)
+        return {"action": "qc", "verdict": verdict, "status": task.get("status"),
+                "passed": passed, "total": total, "already": True, "msg": None,
+                "stdout": f"QC tugas #{tid} sudah tercatat dari @{name} ({passed}/{total} lolos)"}
+    status = task.get("status")
+    if status == "revisi":
+        fix = _qc_fix_after_revision(doc, task)
+        if fix is None:
+            raise TaskStepError(
+                f"ERR: tugas #{tid} status revisi dan file perbaikan belum terkumpul; "
+                "tunggu pelaksana kumpul file perbaikan + lapor, baru QC menilai ulang")
+        qc_reopen_on_fix(doc, task, fix)
+        status = task.get("status")
+    if status != "qc":
+        # Whole-doc races can clobber the stored "qc" back to "dikerjakan";
+        # all steps done + QC required still means the gate is open (the
+        # web panel derives QC the same way).
+        steps = task.get("steps") if isinstance(task.get("steps"), list) else []
+        if steps and all(isinstance(x, dict) and x.get("status") == "selesai" for x in steps):
+            task["status"] = "qc"
+            status = "qc"
+        else:
+            raise TaskStepError(
+                f"ERR: tugas #{tid} status {status}; QC hanya saat status qc/revisi "
+                "(setelah semua langkah selesai)")
+    qc = task.get("qc") if isinstance(task.get("qc"), dict) else {}
+    qc["required"] = req
+    checks = _qc_checks(task)
+    checks.append({"by": name, "verdict": verdict, "note": note,
+                   "ts": _ts_fmt(now_dt), "cid": cid})
+    qc["checks"] = checks
+    task["qc"] = qc
+    passed, total = _qc_counts(task)
+    latest = _qc_latest(task)
+    if verdict == "revisi":
+        qc["revisionAt"] = _ts_fmt(now_dt)
+        task["status"] = "revisi"
+        who = ", ".join("@" + n for n in dict.fromkeys(
+            list(task.get("assignees") or []) + req))
+        text = (f"#{tid} 🔍 QC revisi @{name}: {note} Status revisi — pelaksana kumpul "
+                f"file perbaikan lalu lapor #{tid}; sesudah itu status kembali QC dan "
+                f"semua QC wajib menilai ulang. ({who})")
+        mentions = list(dict.fromkeys(list(task.get("assignees") or []) + req))
+    elif passed == total:
+        task["status"] = "menunggu-owner"
+        text = (f"#{tid} 🔍 QC lolos @{name} ({passed}/{total})"
+                + (f" — {note}" if note else "")
+                + ". Semua QC wajib lolos, menunggu konfirmasi Kyra.")
+        mentions = []
+    else:
+        task["status"] = "qc"
+        remaining = [n for n in req if (latest.get(n) or {}).get("verdict") != "lolos"]
+        text = (f"#{tid} 🔍 QC lolos @{name} ({passed}/{total})"
+                + (f" — {note}" if note else "")
+                + ". Berikutnya QC: " + ", ".join("@" + n for n in remaining) + ".")
+        mentions = remaining
+    task["updatedAt"] = _ts_fmt(now_dt)
+    _ts_append_msg(doc, name, tid, text, cid, now_dt, -1, mentions)
+    return {"action": "qc", "verdict": verdict, "status": task["status"],
+            "passed": passed, "total": total, "already": False, "msg": text,
+            "stdout": f"QC {verdict} tugas #{tid} tercatat (@{name}, {passed}/{total} lolos, "
+                      f"status {task['status']})"}
+
+def qc_verify(doc, name, tid, cid):
+    try:
+        task = _ts_task(doc, tid)
+    except TaskStepError:
+        return False
+    return (any(c.get("cid") == cid and c.get("by") == name for c in _qc_checks(task))
+            and any(m.get("cid") == cid for m in doc.get("messages", [])))
 # ---- end task steps core ----
 
 work = os.environ["WORK"]
@@ -2101,7 +2488,9 @@ if action:
     tid = int(os.environ["TASK_NO"])
     with open(os.path.join(work, "cid.txt"), encoding="utf-8") as handle:
         cid = handle.read().strip()
-    fn = {"ambil": ts_ambil, "selesai": ts_selesai, "lepas": ts_lepas}[action]
+    fn = (lambda d, n, t, nd, c: ts_qc(d, n, t, os.environ.get("QC_VERDICT", ""),
+                                      os.environ.get("QC_NOTE", ""), nd, c)) if action == "qc" \
+        else {"ambil": ts_ambil, "selesai": ts_selesai, "lepas": ts_lepas}[action]
     try:
         info = fn(fresh, name, tid, now_dt, cid)
     except TaskStepError as err:
@@ -2110,14 +2499,14 @@ if action:
             with open(os.path.join(work, "cid-present.txt"), "w", encoding="utf-8") as handle:
                 handle.write("1")
         if cid_here or int(os.environ.get("ATTEMPT", "1")) > 1:
-            msg = f"ERR: kalah klaim tugas #{tid}, sekarang {ts_holder_now(fresh, tid, now_dt)} ({err})"
+            msg = f"ERR: kalah race tugas #{tid}, sekarang {ts_holder_now(fresh, tid, now_dt)} ({err})"
         else:
             msg = str(err)
         with open(os.path.join(work, "abort"), "w", encoding="utf-8") as handle:
             handle.write(msg)
         raise SystemExit(0)
     with open(os.path.join(work, "verify-task.json"), "w", encoding="utf-8") as handle:
-        json.dump({"action": action, "tid": tid, "step": info["step"],
+        json.dump({"action": action, "tid": tid, "step": info.get("step", -1),
                    "cid": cid if info.get("msg") else ""}, handle)
     with open(os.path.join(work, "out.txt"), "w", encoding="utf-8") as handle:
         handle.write(info["stdout"])
@@ -2128,6 +2517,16 @@ else:
             raw_task = handle.read().strip()
         if raw_task.isdigit():
             ts_extend_lock(fresh, name, int(raw_task), now_dt)
+            submit_file = os.path.join(work, "submit.txt")
+            att_file = os.path.join(work, "att.json")
+            is_submit = os.path.exists(att_file) or (
+                os.path.exists(submit_file)
+                and open(submit_file, encoding="utf-8").read().strip() == "1")
+            if is_submit:
+                try:
+                    qc_reopen_on_fix(fresh, _ts_task(fresh, int(raw_task)), now_dt)
+                except TaskStepError:
+                    pass
 
 by_cid = {}
 without_cid = []
@@ -2189,9 +2588,17 @@ if os.path.exists(task_file):
     if spec.get("cid") and any(m.get("cid") == spec["cid"] for m in doc.get("messages", [])):
         with open(os.path.join(work, "cid-present.txt"), "w", encoding="utf-8") as handle:
             handle.write("1")
-    ok = step.get("agent") == name
-    if spec.get("cid"):
-        ok = ok and any(m.get("cid") == spec["cid"] for m in doc.get("messages", []))
+    if spec["action"] == "qc":
+        # qc_verify inline (verify script has no core): check + group msg cid.
+        checks = ((task or {}).get("qc") or {}).get("checks") or []
+        ok = bool(spec.get("cid")) and any(
+            isinstance(c, dict) and c.get("cid") == spec["cid"] and c.get("by") == name
+            for c in checks) and any(
+            m.get("cid") == spec["cid"] for m in doc.get("messages", []))
+    else:
+        ok = step.get("agent") == name
+        if spec.get("cid"):
+            ok = ok and any(m.get("cid") == spec["cid"] for m in doc.get("messages", []))
     if spec["action"] == "ambil":
         ok = ok and step.get("status") == "jalan" and \
             ((task or {}).get("mode") == "paralel" or (lock or {}).get("holder") == name)
@@ -2199,6 +2606,8 @@ if os.path.exists(task_file):
         ok = ok and step.get("status") == "selesai"
     elif spec["action"] == "lepas":
         ok = ok and step.get("status") == "antre" and (lock or {}).get("holder") != name
+    elif spec["action"] == "qc":
+        pass  # ok already computed via qc_verify above
     else:
         ok = False
 elif os.path.exists(cid_file):
@@ -2238,7 +2647,7 @@ done
 
 if [ -n "$TASK_ACTION" ]; then
   HOLDER="$(cat "$WORK/holder.txt" 2>/dev/null || echo "-")"
-  echo "ERR: kalah klaim tugas #$TASK_NO, sekarang dipegang @$HOLDER" >&2
+  echo "ERR: kalah race tugas #$TASK_NO, sekarang dipegang @$HOLDER / cek panel Tugas" >&2
   post_correction
 else
   echo "ERR: tulisan tertimpa berkali-kali, coba lagi sebentar lagi" >&2

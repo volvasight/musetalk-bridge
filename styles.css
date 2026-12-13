@@ -963,3 +963,24 @@ select.login-input option { background: var(--surface-2); color: var(--text); }
 .task-goal-link-row { display: flex; align-items: center; gap: 8px; margin-top: 8px; flex-wrap: wrap; }
 .task-goal-link-row .field-label { margin: 0; }
 .task-goal-link-row select { flex: 1; min-width: 160px; }
+
+/* v4.12 QC gate */
+.task-status.is-qc { background: rgba(150, 120, 255, 0.18); color: #b7a6ff; }
+.task-status.is-revisi { background: var(--error-container); color: var(--error); }
+.task-status.is-menunggu-owner { background: rgba(111, 220, 155, 0.16); color: var(--success); }
+.task-status.is-dibatalkan { background: var(--error-container); color: var(--error); }
+:is([data-theme="light"],[data-theme="krem"]) .task-status.is-qc { background: #e6defc; color: #4b2e83; }
+:is([data-theme="light"],[data-theme="krem"]) .task-status.is-menunggu-owner { background: #d5f2df; color: #12703e; }
+.task-card-qc { font-size: 12px; font-weight: 700; color: #b7a6ff; }
+.task-card-qc.is-revisi { color: var(--error); }
+.task-card-qc.is-menunggu-owner { color: var(--success); }
+.task-detail-qc { margin-bottom: 12px; border: 1px dashed var(--outline); border-radius: 12px; padding: 10px; }
+.task-detail-qc-head { font-weight: 700; margin-bottom: 6px; overflow-wrap: anywhere; }
+.task-qc-row { display: flex; gap: 8px; align-items: baseline; padding: 2px 0; }
+.task-qc-mark { flex: none; width: 16px; text-align: center; font-weight: 700; }
+.task-qc-row.is-lolos .task-qc-mark { color: var(--success); }
+.task-qc-row.is-revisi .task-qc-mark { color: var(--error); }
+.task-qc-row.is-pending { color: var(--text-3); }
+.task-qc-body { overflow-wrap: anywhere; }
+.task-qc-hint, .task-qc-blocked, .task-qc-form-hint { margin-top: 6px; }
+.task-status-actions button:disabled { opacity: .45; cursor: not-allowed; }
