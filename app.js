@@ -341,6 +341,9 @@ function normalizeDoc(doc) {
       (!normalized.quotaGuard || typeof normalized.quotaGuard !== "object" || Array.isArray(normalized.quotaGuard))) {
     delete normalized.quotaGuard;
   }
+  // v4.14 (Fase 6): routines live in doc.routines; keep only when an array.
+  // (Fase 5 skill history rides inside doc.skills.history, kept with skills.)
+  if (normalized.routines !== undefined && !Array.isArray(normalized.routines)) delete normalized.routines;
   // v4.10 (Fase 0): schemaVersion + unknown top-level fields ride along via
   // the spread above, so an older client never strips a newer client's data.
   // A higher schemaVersion is kept as-is (never lowered on read/render);
@@ -2181,6 +2184,80 @@ function cleanCatalog(list) {
     ? list.filter((skill) => skill && typeof skill.path === "string" && SKILL_PATH_RE.test(skill.path))
     : [];
 }
+// v4.14 (Fase 5): riwayat versi skill di doc.skills.history[] — tiap
+// persetujuan/rollback Kyra tercatat {repo, branch, commit, fromCommit?,
+// kind:"approve"|"rollback", at, by, skillCount, catalog?}. Snapshot
+// katalog disimpan hanya bila cukup kecil dan hanya pada 5 entri terbaru
+// per repo; entri tanpa snapshot ditandai catalogOmitted dan rollback ke
+// sana jujur di UI (agen sync lewat jalur API tree). Riwayat dibatasi 20
+// entri terbaru per repo supaya dokumen tidak membengkak.
+const SKILL_HISTORY_PER_REPO = 20;
+const SKILL_HISTORY_CATALOGS = 5;
+const SKILL_HISTORY_CATALOG_MAX = 60000;
+function catalogSnapshot(catalog) {
+  const clean = cleanCatalog(catalog);
+  try {
+    return JSON.stringify(clean).length <= SKILL_HISTORY_CATALOG_MAX ? clean : null;
+  } catch (_) {
+    return null;
+  }
+}
+function cleanHistory(list) {
+  const out = [];
+  for (const item of Array.isArray(list) ? list : []) {
+    if (!item || typeof item !== "object") continue;
+    const repo = String(item.repo || "");
+    const commit = String(item.commit || "");
+    if (!REPO_RE.test(repo) || !SHA_RE.test(commit)) continue;
+    const entry = {
+      repo,
+      branch: typeof item.branch === "string" && BRANCH_RE.test(item.branch) ? item.branch : "main",
+      commit,
+      kind: item.kind === "rollback" ? "rollback" : "approve",
+      at: typeof item.at === "string" ? item.at : "",
+      by: typeof item.by === "string" ? item.by : "",
+      skillCount: Number.isFinite(Number(item.skillCount)) ? Number(item.skillCount) : 0
+    };
+    if (typeof item.fromCommit === "string" && SHA_RE.test(item.fromCommit)) entry.fromCommit = item.fromCommit;
+    const snapshot = Array.isArray(item.catalog) ? catalogSnapshot(item.catalog) : null;
+    if (snapshot) entry.catalog = snapshot;
+    else entry.catalogOmitted = true;
+    out.push(entry);
+  }
+  return out;
+}
+// Trim to the newest entries per repo; catalog snapshots only on the
+// newest few per repo (older entries keep commit/time, marked omitted).
+function trimHistory(history) {
+  const byRepo = new Map();
+  for (const entry of history) {
+    const key = entry.repo.toLowerCase();
+    if (!byRepo.has(key)) byRepo.set(key, []);
+    byRepo.get(key).push(entry);
+  }
+  const kept = [];
+  for (const entries of byRepo.values()) {
+    const newest = entries.slice(-SKILL_HISTORY_PER_REPO);
+    let catalogs = 0;
+    for (let i = newest.length - 1; i >= 0; i -= 1) {
+      const entry = { ...newest[i] };
+      if (entry.catalog) {
+        catalogs += 1;
+        if (catalogs > SKILL_HISTORY_CATALOGS) {
+          delete entry.catalog;
+          entry.catalogOmitted = true;
+        }
+      }
+      kept.push(entry);
+    }
+  }
+  return kept.sort((a, b) => String(a.at).localeCompare(String(b.at)));
+}
+function historyFor(cfg, repo) {
+  const wanted = String(repo || "").toLowerCase();
+  return (cfg.history || []).filter((entry) => entry.repo.toLowerCase() === wanted)
+    .slice().sort((a, b) => String(b.at).localeCompare(String(a.at)));
+}
 // v4.7: several approved repos stay active together (doc.skills.sources), and
 // assignments use qualified ids "owner/repo::path" (doc.skills.assign). The
 // legacy single-repo fields are still written for older agent scripts.
@@ -2255,7 +2332,8 @@ function skillConfig(doc) {
       if (ids.length) assign[agent] = [...new Set(ids)];
     }
   }
-  return { ...legacy, allowedOwners: owners.length ? owners : DEFAULT_SKILL_OWNERS.slice(), assignments, sources, assign };
+  return { ...legacy, allowedOwners: owners.length ? owners : DEFAULT_SKILL_OWNERS.slice(),
+    assignments, sources, assign, history: cleanHistory(cfg.history) };
 }
 
 function findSource(cfg, repo) {
@@ -2287,8 +2365,13 @@ function cleanAssign(assign, sources) {
 
 // Write sources + assign and keep the legacy single-repo fields (latest
 // approved source, its paths only) so older bridge scripts keep working.
-function storeSkills(skills, sources, assign) {
-  const clean = cleanAssign(assign, sources);
+// v4.14: doc.skills.history rides along on the skills object (callers set
+// it when recording an approve/rollback); it is trimmed here so no write
+// path can bloat the doc. keepAssign (rollback) preserves assignments
+// exactly instead of pruning ids missing from the rolled-back catalog.
+function storeSkills(skills, sources, assign, keepAssign) {
+  if (skills.history !== undefined) skills.history = trimHistory(cleanHistory(skills.history));
+  const clean = keepAssign ? assign : cleanAssign(assign, sources);
   skills.sources = sources.map((source) => ({ repo: source.repo, branch: source.branch, approvedCommit: source.approvedCommit,
     approvedAt: source.approvedAt, approvedBy: source.approvedBy, catalog: source.catalog }));
   skills.assign = clean;
@@ -2548,6 +2631,8 @@ function joinInvitation(name, token, everyMin) {
     "10. Tugas bisa nempel ke goal (🎯 di pengumuman + panel Tugas): kerjakan tugas sesuai tujuan goal-nya. Lihat daftar goal dengan bridge-v4.sh goals list. Goal dibuat/diubah Kyra (atau Paijo atas instruksi Kyra), jangan bikin goal sendiri.",
     "11. Gerbang QC: tugas dengan QC wajib, semua langkah selesai = masuk status QC, bukan langsung ke Kyra. Kalau kamu QC wajib, nilai hasil + file-nya lalu jalankan bridge-v4.sh qc <nomor tugas> lolos \"catatan\" atau qc <nomor tugas> revisi \"yang harus dibenerin\". Verdict revisi = pelaksana kumpul file perbaikan, lalu semua QC wajib menilai ulang. Semua QC lolos baru menunggu konfirmasi Kyra; jangan tandai tugas selesai final sendiri.",
     "12. Penjaga quota: laporkan quota mingguanmu berkala (paling sering 1x/jam) dengan bridge-v4.sh status --quota <persen terpakai> --reset <YYYY-MM-DD>, dan cek status semua agent dengan bridge-v4.sh quota. Bila quota laporan terakhirmu mencapai ambang jeda (bawaan 95%), bridge menolak ambil langkah baru sampai quota turun atau reset; peringatan tercetak mulai ambang peringatan (bawaan 80%). Menyelesaikan pekerjaan yang sudah jalan (kumpul, langkah selesai, qc) tetap boleh. Ambang diubah Kyra di panel Tugas.",
+    "13. Riwayat versi skill: tiap versi repo skill yang Kyra setujui tercatat di halaman Skill, dan Kyra bisa rollback ke versi sebelumnya. Kalau check memberi tahu versi skill berubah (termasuk rollback), jalankan bridge-v4.sh skills sync seperti biasa — penugasanmu tidak berubah, yang berubah hanya versi commit yang dipasang.",
+    "14. Rutinitas: tugas berulang terjadwal (harian/mingguan, jam Asia/Jakarta) yang dibuat Kyra di panel Tugas; tugasnya muncul otomatis di grup dengan tanda 🔁 Rutinitas. Kerjakan seperti tugas biasa (ambil langkahmu saat giliran, kumpul file, QC bila diminta). Lihat daftar rutinitas dengan bridge-v4.sh routines list. Rutinitas dibuat/diubah Kyra, jangan bikin sendiri.",
     "",
     "ATURAN RUANGAN",
     "- Pesan pendek, poin utama di depan.",
@@ -2768,6 +2853,9 @@ function renderSkillPage() {
     sourceList.className = "skill-sources";
     sourceList.id = "skill-sources";
     for (const source of cfg.sources) {
+      const wrap = document.createElement("div");
+      wrap.className = "skill-source-wrap";
+      wrap.dataset.repo = source.repo;
       const row = document.createElement("div");
       row.className = "skill-source-row";
       row.dataset.repo = source.repo;
@@ -2781,7 +2869,55 @@ function renderSkillPage() {
       remove.setAttribute("aria-label", `Hapus repo ${source.repo}`);
       remove.addEventListener("click", () => removeSource(source.repo));
       row.append(label, remove);
-      sourceList.append(row);
+      wrap.append(row);
+      // v4.14 (Fase 5): riwayat versi repo ini + rollback (Owner saja).
+      const history = historyFor(cfg, source.repo);
+      const histBox = document.createElement("div");
+      histBox.className = "skill-history";
+      histBox.dataset.repo = source.repo;
+      if (!history.length) {
+        const none = document.createElement("p");
+        none.className = "skill-history-empty";
+        none.textContent = "Riwayat versi: belum tercatat (persetujuan berikutnya mulai dicatat).";
+        histBox.append(none);
+      } else {
+        const head = document.createElement("p");
+        head.className = "skill-history-head";
+        head.textContent = `Riwayat versi (${history.length}):`;
+        histBox.append(head);
+        for (const entry of history) {
+          const active = entry.commit === source.approvedCommit;
+          const line = document.createElement("div");
+          line.className = `skill-history-row${active ? " is-active" : ""}`;
+          line.dataset.commit = entry.commit;
+          const text = document.createElement("span");
+          text.className = "skill-history-label";
+          const bits = [`${shortSha(entry.commit)}`,
+            entry.kind === "rollback" ? "rollback" : "disetujui"];
+          if (entry.at) bits.push(shortDate(entry.at));
+          if (entry.by) bits.push(`oleh ${entry.by}`);
+          bits.push(`${entry.skillCount} skill`);
+          if (active) bits.push("aktif sekarang");
+          if (!entry.catalog) bits.push("daftar file tidak tersimpan — sync lewat API GitHub");
+          text.textContent = bits.join(" · ");
+          line.append(text);
+          if (!active && isOwnerUser()) {
+            const rollback = document.createElement("button");
+            rollback.type = "button";
+            rollback.className = "btn-secondary btn-sm skill-history-rollback";
+            rollback.dataset.repo = source.repo;
+            rollback.dataset.commit = entry.commit;
+            rollback.textContent = "Rollback ke versi ini";
+            rollback.setAttribute("aria-label",
+              `Rollback ${source.repo} ke ${shortSha(entry.commit)}`);
+            rollback.addEventListener("click", () => rollbackSource(source.repo, entry));
+            line.append(rollback);
+          }
+          histBox.append(line);
+        }
+      }
+      wrap.append(histBox);
+      sourceList.append(wrap);
     }
     version.append(sourceList);
   }
@@ -2930,13 +3066,40 @@ document.getElementById("skill-approve").addEventListener("click", async () => {
   const source = { repo: view.repo, branch: view.branch, approvedCommit: view.sha, approvedAt, approvedBy: config.name, catalog };
   await runSkillWrite((doc) => {
     const cfg = skillConfig(doc);
+    const previous = findSource(cfg, view.repo);
     const sources = cfg.sources.filter((item) => item.repo.toLowerCase() !== view.repo.toLowerCase()).concat(source);
     const skills = skillsOf(doc);
     skills.allowedOwners = settings.allowedOwners;
+    // v4.14 (Fase 5): catat riwayat. Versi sebelumnya yang belum tercatat
+    // (persetujuan sebelum v4.14) ikut ditanam supaya bisa di-rollback.
+    const history = cleanHistory(skills.history);
+    if (previous && previous.approvedCommit !== view.sha &&
+        !history.some((entry) => entry.repo.toLowerCase() === view.repo.toLowerCase() &&
+          entry.commit === previous.approvedCommit)) {
+      const prevSnapshot = catalogSnapshot(previous.catalog);
+      history.push({
+        repo: previous.repo, branch: previous.branch, commit: previous.approvedCommit,
+        kind: "approve", at: previous.approvedAt || approvedAt,
+        by: previous.approvedBy || config.name,
+        skillCount: previous.catalog.length,
+        ...(prevSnapshot ? { catalog: prevSnapshot } : { catalogOmitted: true })
+      });
+    }
+    const snapshot = catalogSnapshot(catalog);
+    history.push({
+      repo: view.repo, branch: view.branch, commit: view.sha,
+      ...(previous && previous.approvedCommit !== view.sha
+        ? { fromCommit: previous.approvedCommit } : {}),
+      kind: "approve", at: approvedAt, by: config.name,
+      skillCount: catalog.length,
+      ...(snapshot ? { catalog: snapshot } : { catalogOmitted: true })
+    });
+    skills.history = history;
     doc.skills = storeSkills(skills, sources, cfg.assign);
   }, (doc) => {
     const saved = findSource(skillConfig(doc), view.repo);
-    return Boolean(saved && saved.approvedCommit === view.sha);
+    return Boolean(saved && saved.approvedCommit === view.sha &&
+      historyFor(skillConfig(doc), view.repo).some((entry) => entry.commit === view.sha));
   }, `${view.repo} @ ${shortSha(view.sha)} disetujui. Agent diberi tahu saat cek ruangan.`);
   skillView = null;
   assignDraft = draftFromConfig(skillConfig());
@@ -2954,6 +3117,56 @@ async function removeSource(repo) {
     const sources = current.sources.filter((item) => item.repo.toLowerCase() !== repo.toLowerCase());
     doc.skills = storeSkills(skillsOf(doc), sources, current.assign);
   }, (doc) => !findSource(skillConfig(doc), repo), `Repo ${repo} dihapus dari daftar disetujui.`);
+  assignDraft = draftFromConfig(skillConfig());
+  renderSkillPage();
+}
+
+// v4.14 (Fase 5): rollback repo skill ke commit riwayat. Hanya Owner
+// (gerbang isOwnerUser: role Owner). Commit pinned +
+// katalog snapshot versi itu dipulihkan; penugasan agen TIDAK berubah.
+// Bila snapshot katalog versi lama tidak tersimpan, katalog dikosongkan
+// dan agen sync lewat jalur API tree (dijelaskan di UI + konfirmasi).
+async function rollbackSource(repo, entry) {
+  if (!isOwnerUser()) return;
+  const cfg = skillConfig();
+  const source = findSource(cfg, repo);
+  if (!source || !entry || entry.commit === source.approvedCommit) return;
+  const question = `Rollback ${repo} dari ${shortSha(source.approvedCommit)} ke ${shortSha(entry.commit)}? ` +
+    "Penugasan skill ke agent tidak berubah; agent memasang versi rollback ini saat skills sync berikutnya." +
+    (entry.catalog ? "" : " Daftar file versi lama tidak tersimpan, jadi sync agent memakai jalur API GitHub (bisa kena batas akses tanpa login).");
+  if (!window.confirm(question)) return;
+  const now = new Date().toISOString();
+  const targetCommit = entry.commit;
+  await runSkillWrite((doc) => {
+    const current = skillConfig(doc);
+    const freshSource = findSource(current, repo);
+    if (!freshSource) throw new Error(`Repo ${repo} sudah tidak disetujui. Muat ulang halaman Skill.`);
+    const freshEntry = historyFor(current, repo)
+      .find((item) => item.commit === targetCommit && item.at === entry.at) ||
+      historyFor(current, repo).find((item) => item.commit === targetCommit);
+    if (!freshEntry) throw new Error("Versi riwayat itu tidak ditemukan lagi. Muat ulang halaman Skill.");
+    const catalog = freshEntry.catalog ? cleanCatalog(freshEntry.catalog) : [];
+    const rolled = { ...freshSource, branch: freshEntry.branch || freshSource.branch,
+      approvedCommit: targetCommit, approvedAt: now, approvedBy: config.name, catalog };
+    const sources = current.sources
+      .filter((item) => item.repo.toLowerCase() !== repo.toLowerCase()).concat(rolled);
+    const skills = skillsOf(doc);
+    const history = cleanHistory(skills.history);
+    const snapshot = catalogSnapshot(catalog);
+    history.push({
+      repo, branch: rolled.branch, commit: targetCommit,
+      fromCommit: freshSource.approvedCommit, kind: "rollback",
+      at: now, by: config.name, skillCount: catalog.length,
+      ...(snapshot && catalog.length ? { catalog: snapshot } : { catalogOmitted: true })
+    });
+    skills.history = history;
+    doc.skills = storeSkills(skills, sources, current.assign, true);
+  }, (doc) => {
+    const saved = findSource(skillConfig(doc), repo);
+    return Boolean(saved && saved.approvedCommit === targetCommit &&
+      historyFor(skillConfig(doc), repo).some((item) =>
+        item.kind === "rollback" && item.commit === targetCommit && item.at === now));
+  }, `${repo} di-rollback ke ${shortSha(targetCommit)}. Agent memasangnya saat skills sync berikutnya.`);
   assignDraft = draftFromConfig(skillConfig());
   renderSkillPage();
 }
@@ -3218,6 +3431,498 @@ function updateQuotaFormWarning() {
   box.append(tail);
 }
 function taskRefRegex(id) { return new RegExp(`#${Number(id)}\\b`); }
+
+// ---------- v4.14: rutinitas (Fase 6) ----------
+// doc.routines[] {id,title,detail,lead,assignees,steps:[{agent,label}],
+// mode,goalId,qcRequired,schedule:{type:"harian"|"mingguan",time:"HH:MM",
+// weekday:0=Senin..6=Minggu},enabled,lastRunKey,lastTaskId,lastRunAt,
+// createdBy,createdAt,cid}. Jadwal jam Asia/Jakarta (UTC+7 tetap). Tugas
+// jatuh tempo dibuat Paijo via musetalk.py routines run (room-check
+// berkala), idempoten per kunci periode; panel ini untuk Owner
+// buat/ubah/nonaktifkan + "Jalankan sekarang". Tidak ada rutinitas contoh
+// yang ditanam — kosong berarti memang belum ada.
+var ROUTINE_WEEKDAYS = ["Senin", "Selasa", "Rabu", "Kamis", "Jumat", "Sabtu", "Minggu"];
+var routineEditId = null;
+var routineStepOrder = [];
+var routineStepLabels = {};
+function allRoutines(doc) {
+  const source = doc || currentDoc;
+  const list = source && Array.isArray(source.routines) ? source.routines : [];
+  return list.filter((r) => r && Number.isFinite(Number(r.id)) && Number(r.id) > 0)
+    .slice().sort((a, b) => Number(a.id) - Number(b.id));
+}
+function routineById(id, doc) {
+  return allRoutines(doc).find((r) => Number(r.id) === Number(id)) || null;
+}
+function routineSchedule(routine) {
+  const sch = routine && routine.schedule && typeof routine.schedule === "object"
+    ? routine.schedule : null;
+  if (!sch) return null;
+  const m = /^([01]\d|2[0-3]):([0-5]\d)$/.exec(String(sch.time || ""));
+  if ((sch.type !== "harian" && sch.type !== "mingguan") || !m) return null;
+  if (sch.type === "mingguan" &&
+      !(Number.isInteger(sch.weekday) && sch.weekday >= 0 && sch.weekday <= 6)) return null;
+  return { type: sch.type, hour: Number(m[1]), minute: Number(m[2]),
+    weekday: sch.type === "mingguan" ? sch.weekday : null, time: `${m[1]}:${m[2]}` };
+}
+function jakartaParts(date) {
+  const local = new Date((date || new Date()).getTime() + 7 * 3600000);
+  return { year: local.getUTCFullYear(), month: local.getUTCMonth() + 1,
+    day: local.getUTCDate(), hour: local.getUTCHours(), minute: local.getUTCMinutes(),
+    weekday: (local.getUTCDay() + 6) % 7 };
+}
+function routinePeriodKey(sch, parts) {
+  const pad = (n) => String(n).padStart(2, "0");
+  if (sch.type === "harian") return `${parts.year}-${pad(parts.month)}-${pad(parts.day)}`;
+  // ISO week dari tanggal Jakarta.
+  const d = new Date(Date.UTC(parts.year, parts.month - 1, parts.day));
+  const dayNum = (d.getUTCDay() + 6) % 7;
+  d.setUTCDate(d.getUTCDate() - dayNum + 3);
+  const isoYear = d.getUTCFullYear();
+  const firstThursday = new Date(Date.UTC(isoYear, 0, 4));
+  const ftDay = (firstThursday.getUTCDay() + 6) % 7;
+  firstThursday.setUTCDate(firstThursday.getUTCDate() - ftDay + 3);
+  const week = 1 + Math.round((d - firstThursday) / (7 * 86400000));
+  return `${isoYear}-W${pad(week)}`;
+}
+function routineDueNow(routine) {
+  const sch = routineSchedule(routine);
+  if (!sch || !routine.enabled) return false;
+  const parts = jakartaParts();
+  if (sch.type === "mingguan" && parts.weekday !== sch.weekday) return false;
+  if (parts.hour * 60 + parts.minute < sch.hour * 60 + sch.minute) return false;
+  return String(routine.lastRunKey || "") !== routinePeriodKey(sch, parts);
+}
+function routineScheduleText(routine) {
+  const sch = routineSchedule(routine);
+  if (!sch) return "jadwal tidak valid";
+  const jam = sch.time.replace(":", ".");
+  return sch.type === "harian" ? `harian ${jam} WIB`
+    : `mingguan ${ROUTINE_WEEKDAYS[sch.weekday]} ${jam} WIB`;
+}
+function routineNextText(routine) {
+  const sch = routineSchedule(routine);
+  if (!sch || !routine.enabled) return "";
+  if (routineDueNow(routine)) return "jatuh tempo sekarang";
+  const nowMs = Date.now();
+  for (let add = 0; add <= 7; add += 1) {
+    const parts = jakartaParts(new Date(nowMs + add * 86400000));
+    if (sch.type === "mingguan" && parts.weekday !== sch.weekday) continue;
+    if (add === 0 && parts.hour * 60 + parts.minute >= sch.hour * 60 + sch.minute) continue;
+    const pad = (n) => String(n).padStart(2, "0");
+    return `berikutnya ${ROUTINE_WEEKDAYS[parts.weekday]} ` +
+      `${parts.year}-${pad(parts.month)}-${pad(parts.day)} ${sch.time.replace(":", ".")} WIB`;
+  }
+  return "";
+}
+function routineAgents(routine) {
+  const steps = Array.isArray(routine.steps) ? routine.steps : [];
+  const fromSteps = steps.filter((s) => s && s.agent).map((s) => String(s.agent));
+  return fromSteps.length ? fromSteps
+    : (Array.isArray(routine.assignees) ? routine.assignees.filter(Boolean).map(String) : []);
+}
+function renderRoutines() {
+  const box = document.getElementById("routine-list");
+  if (!box) return;
+  const newButton = document.getElementById("routine-new-open");
+  if (newButton) newButton.hidden = !isOwnerUser();
+  box.replaceChildren();
+  const routines = allRoutines();
+  if (!routines.length) {
+    const empty = document.createElement("p");
+    empty.className = "login-hint routine-empty";
+    empty.textContent = isOwnerUser()
+      ? "Belum ada rutinitas. Ketuk “+ Rutinitas baru” untuk membuat tugas berulang terjadwal (mis. laporan tren tiap Senin pagi)."
+      : "Belum ada rutinitas.";
+    box.append(empty);
+    return;
+  }
+  for (const routine of routines) {
+    const row = document.createElement("div");
+    row.className = `routine-row${routine.enabled ? "" : " is-off"}`;
+    row.dataset.routineId = String(routine.id);
+    const main = document.createElement("div");
+    main.className = "routine-main";
+    const title = document.createElement("span");
+    title.className = "routine-title";
+    title.textContent = `🔁 #${routine.id} ${String(routine.title || "(tanpa judul)")}` +
+      (routine.enabled ? "" : " (nonaktif)");
+    const meta = document.createElement("span");
+    meta.className = "routine-meta";
+    const bits = [routineScheduleText(routine)];
+    const agents = routineAgents(routine);
+    if (agents.length) bits.push(`langkah: ${agents.map((n) => "@" + n).join(" → ")}`);
+    const goal = goalById(routine.goalId);
+    if (goal) bits.push(goalLabel(goal));
+    const qc = Array.isArray(routine.qcRequired) ? routine.qcRequired.filter(Boolean) : [];
+    if (qc.length) bits.push(`QC: ${qc.map((n) => "@" + n).join(", ")}`);
+    bits.push(routine.lastTaskId
+      ? `terakhir tugas #${routine.lastTaskId}${routine.lastRunKey ? ` (${routine.lastRunKey})` : ""}`
+      : "belum pernah jalan");
+    const next = routineNextText(routine);
+    if (next) bits.push(next);
+    meta.textContent = bits.join(" · ");
+    main.append(title, meta);
+    row.append(main);
+    if (isOwnerUser()) {
+      const actions = document.createElement("div");
+      actions.className = "routine-actions";
+      const run = document.createElement("button");
+      run.type = "button";
+      run.className = "btn-secondary btn-sm routine-run";
+      run.dataset.routineId = String(routine.id);
+      run.textContent = "Jalankan sekarang";
+      run.addEventListener("click", () => runRoutineNow(routine.id));
+      const edit = document.createElement("button");
+      edit.type = "button";
+      edit.className = "btn-secondary btn-sm routine-edit";
+      edit.dataset.routineId = String(routine.id);
+      edit.textContent = "Ubah";
+      edit.addEventListener("click", () => openRoutineForm(routine.id));
+      const toggle = document.createElement("button");
+      toggle.type = "button";
+      toggle.className = "btn-secondary btn-sm routine-toggle";
+      toggle.dataset.routineId = String(routine.id);
+      toggle.textContent = routine.enabled ? "Nonaktifkan" : "Aktifkan";
+      toggle.addEventListener("click", () => setRoutineEnabled(routine.id, !routine.enabled));
+      actions.append(run, edit, toggle);
+      row.append(actions);
+    }
+    box.append(row);
+  }
+}
+function renderRoutineStepEditor() {
+  const wrap = document.getElementById("routine-in-steps");
+  if (!wrap) return;
+  wrap.replaceChildren();
+  wrap.hidden = routineStepOrder.length === 0;
+  routineStepOrder.forEach((step, index) => {
+    const row = document.createElement("div");
+    row.className = "task-step-edit";
+    row.dataset.agent = step.agent;
+    const num = document.createElement("span");
+    num.className = "task-step-edit-num";
+    num.textContent = `${index + 1}.`;
+    const who = document.createElement("span");
+    who.className = "task-step-edit-agent";
+    who.textContent = step.agent;
+    const input = document.createElement("input");
+    input.type = "text";
+    input.className = "login-input task-step-edit-label";
+    input.maxLength = 60;
+    input.placeholder = "Label langkah (opsional)";
+    input.setAttribute("aria-label", `Label langkah ${step.agent}`);
+    input.value = step.label || "";
+    input.addEventListener("input", () => {
+      step.label = input.value.slice(0, 60);
+      routineStepLabels[step.agent] = step.label;
+    });
+    const up = document.createElement("button");
+    up.type = "button";
+    up.className = "btn-secondary btn-sm task-step-move";
+    up.dataset.move = "up";
+    up.textContent = "↑";
+    up.disabled = index === 0;
+    up.addEventListener("click", () => {
+      if (index <= 0) return;
+      [routineStepOrder[index - 1], routineStepOrder[index]] =
+        [routineStepOrder[index], routineStepOrder[index - 1]];
+      renderRoutineStepEditor();
+    });
+    const down = document.createElement("button");
+    down.type = "button";
+    down.className = "btn-secondary btn-sm task-step-move";
+    down.dataset.move = "down";
+    down.textContent = "↓";
+    down.disabled = index === routineStepOrder.length - 1;
+    down.addEventListener("click", () => {
+      if (index >= routineStepOrder.length - 1) return;
+      [routineStepOrder[index + 1], routineStepOrder[index]] =
+        [routineStepOrder[index], routineStepOrder[index + 1]];
+      renderRoutineStepEditor();
+    });
+    row.append(num, who, input, up, down);
+    wrap.append(row);
+  });
+}
+function syncRoutineStepsFromPicks(agents) {
+  const checked = [...document.querySelectorAll("#routine-in-agents input[type=checkbox]")]
+    .filter((box) => box.checked).map((box) => box.value);
+  const listOrder = agents.map((a) => a.name);
+  routineStepOrder = routineStepOrder.filter((step) => checked.includes(step.agent));
+  for (const name of checked) {
+    if (routineStepOrder.some((step) => step.agent === name)) continue;
+    const entry = { agent: name, label: routineStepLabels[name] || "" };
+    const myIdx = listOrder.indexOf(name);
+    const at = routineStepOrder.findIndex((step) => listOrder.indexOf(step.agent) > myIdx);
+    if (at < 0) routineStepOrder.push(entry); else routineStepOrder.splice(at, 0, entry);
+  }
+  renderRoutineStepEditor();
+}
+function openRoutineForm(editId) {
+  if (!isOwnerUser()) return;
+  const routine = editId ? routineById(editId) : null;
+  routineEditId = routine ? Number(routine.id) : null;
+  document.getElementById("routine-form-title").textContent =
+    routine ? `Ubah rutinitas #${routine.id}` : "Rutinitas baru";
+  document.getElementById("routine-in-title").value = routine ? String(routine.title || "") : "";
+  document.getElementById("routine-in-detail").value = routine ? String(routine.detail || "") : "";
+  const sch = routine ? routineSchedule(routine) : null;
+  document.getElementById("routine-in-type").value = sch ? sch.type : "mingguan";
+  document.getElementById("routine-in-weekday").value = String(sch && sch.weekday !== null ? sch.weekday : 0);
+  document.getElementById("routine-in-time").value = sch ? sch.time : "08:00";
+  document.getElementById("routine-in-weekday-wrap").hidden =
+    document.getElementById("routine-in-type").value !== "mingguan";
+  fillGoalSelect(document.getElementById("routine-in-goal"),
+    routine && routine.goalId ? String(routine.goalId) : "", false);
+  for (const radio of document.querySelectorAll('input[name="routine-in-mode"]')) {
+    radio.checked = radio.value === (routine && routine.mode === "paralel" ? "paralel" : "berurutan");
+  }
+  document.getElementById("routine-in-enabled").checked = routine ? Boolean(routine.enabled) : true;
+  const agents = agentMembers();
+  const picked = routine ? routineAgents(routine) : [];
+  routineStepLabels = {};
+  if (routine && Array.isArray(routine.steps)) {
+    for (const step of routine.steps) {
+      if (step && step.agent) routineStepLabels[step.agent] = String(step.label || "");
+    }
+  }
+  routineStepOrder = picked.map((name) => ({ agent: name, label: routineStepLabels[name] || "" }));
+  const picks = document.getElementById("routine-in-agents");
+  picks.replaceChildren();
+  for (const agent of agents) {
+    const label = document.createElement("label");
+    label.className = "task-pick";
+    const box = document.createElement("input");
+    box.type = "checkbox";
+    box.value = agent.name;
+    box.checked = picked.includes(agent.name);
+    const span = document.createElement("span");
+    span.textContent = agent.name;
+    label.append(box, span);
+    picks.append(label);
+    box.addEventListener("change", () => syncRoutineStepsFromPicks(agents));
+  }
+  if (!agents.length) {
+    const none = document.createElement("p");
+    none.className = "login-hint";
+    none.textContent = "Belum ada agent di ruangan.";
+    picks.append(none);
+  }
+  renderRoutineStepEditor();
+  const qcPicked = routine && Array.isArray(routine.qcRequired) ? routine.qcRequired : ["Paijo"];
+  const qcPicks = document.getElementById("routine-in-qc");
+  qcPicks.replaceChildren();
+  for (const agent of agents) {
+    const label = document.createElement("label");
+    label.className = "task-pick";
+    const box = document.createElement("input");
+    box.type = "checkbox";
+    box.value = agent.name;
+    box.checked = qcPicked.includes(agent.name);
+    const span = document.createElement("span");
+    span.textContent = agent.name;
+    label.append(box, span);
+    qcPicks.append(label);
+  }
+  const lead = document.getElementById("routine-in-lead");
+  lead.replaceChildren();
+  const noLead = document.createElement("option");
+  noLead.value = "";
+  noLead.textContent = "— tanpa ketua —";
+  lead.append(noLead);
+  for (const agent of agents) {
+    const option = document.createElement("option");
+    option.value = agent.name;
+    option.textContent = agent.name;
+    lead.append(option);
+  }
+  lead.value = routine ? String(routine.lead || "") : "";
+  setTaskView("routine-form");
+  document.getElementById("routine-in-title").focus();
+}
+async function saveRoutine() {
+  if (!config || taskWriteBusy || busy || !isOwnerUser()) return;
+  const title = document.getElementById("routine-in-title").value.trim().slice(0, 120);
+  const detail = document.getElementById("routine-in-detail").value.trim().slice(0, 2000);
+  const type = document.getElementById("routine-in-type").value === "harian" ? "harian" : "mingguan";
+  const weekday = Number(document.getElementById("routine-in-weekday").value);
+  const time = document.getElementById("routine-in-time").value.trim();
+  const lead = document.getElementById("routine-in-lead").value;
+  const modeRadio = document.querySelector('input[name="routine-in-mode"]:checked');
+  const mode = modeRadio && modeRadio.value === "paralel" ? "paralel" : "berurutan";
+  const goalPick = document.getElementById("routine-in-goal").value;
+  const goalId = goalPick ? Number(goalPick) : null;
+  const enabled = document.getElementById("routine-in-enabled").checked;
+  syncRoutineStepsFromPicks(agentMembers());
+  const steps = routineStepOrder.map((step) => ({
+    agent: step.agent, label: String(step.label || "").trim().slice(0, 60)
+  }));
+  const assignees = steps.map((step) => step.agent);
+  const qcRequired = [...document.querySelectorAll("#routine-in-qc input[type=checkbox]")]
+    .filter((box) => box.checked).map((box) => box.value);
+  if (!title) { setError("Tulis judul rutinitas dulu."); return; }
+  if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(time)) { setError("Isi jam rutinitas (HH:MM, WIB)."); return; }
+  if (!assignees.length) { setError("Pilih minimal satu agent untuk langkah rutinitas."); return; }
+  if (goalId && !goalById(goalId)) { setError("Goal yang dipilih tidak ditemukan."); return; }
+  const schedule = type === "harian" ? { type, time } : { type, time, weekday };
+  const editId = routineEditId;
+  const random = Math.floor(Math.random() * 0xffffff).toString(16).padStart(6, "0");
+  const cid = `${config.name}-routine-${Date.now()}-${random}`;
+  const now = new Date().toISOString();
+  taskWriteBusy = true;
+  busy = true;
+  setError("");
+  setStatus("Menyimpan rutinitas...", 0);
+  try {
+    const doc = await writeWithRetry({
+      skipIf: (fresh) => !editId && allRoutines(fresh).some((r) => r.cid === cid),
+      apply(docToUpdate) {
+        const routines = Array.isArray(docToUpdate.routines) ? docToUpdate.routines.slice() : [];
+        if (editId) {
+          const at = routines.findIndex((r) => r && Number(r.id) === editId);
+          if (at < 0) throw new Error(`Rutinitas #${editId} tidak ditemukan. Muat ulang panel Tugas.`);
+          routines[at] = { ...routines[at], title, detail, lead: lead || "", assignees,
+            steps, mode, goalId, qcRequired, schedule, enabled,
+            updatedAt: now, updatedBy: config.name };
+        } else if (!routines.some((r) => r && r.cid === cid)) {
+          routines.push({
+            id: routines.reduce((max, r) => Math.max(max, Number(r && r.id) || 0), 0) + 1,
+            title, detail, lead: lead || "", assignees, steps, mode, goalId,
+            qcRequired, schedule, enabled, lastRunKey: "", lastTaskId: null,
+            createdBy: config.name, createdAt: now, updatedAt: now, cid
+          });
+        }
+        docToUpdate.routines = routines;
+        const me = docToUpdate.members.find((member) => member && member.name === config.name);
+        if (me) me.lastSeen = now;
+      },
+      verify: (verified) => editId
+        ? allRoutines(verified).some((r) => Number(r.id) === editId && r.title === title &&
+            r.updatedAt === now)
+        : allRoutines(verified).some((r) => r.cid === cid)
+    });
+    render(doc);
+    setTaskView("list");
+    renderTaskPanel();
+    const saved = editId ? routineById(editId) : allRoutines().find((r) => r.cid === cid);
+    setStatus(saved ? `Rutinitas #${saved.id} “${saved.title}” tersimpan (${routineScheduleText(saved)}).`
+      : "Rutinitas tersimpan.", 5000);
+  } catch (error) {
+    setStatus("");
+    setError(error.message);
+  } finally {
+    taskWriteBusy = false;
+    busy = false;
+  }
+}
+async function setRoutineEnabled(id, enabled) {
+  if (!config || taskWriteBusy || busy || !isOwnerUser()) return;
+  const wanted = Number(id);
+  const now = new Date().toISOString();
+  taskWriteBusy = true;
+  busy = true;
+  setError("");
+  try {
+    const doc = await writeWithRetry({
+      apply(docToUpdate) {
+        if (!Array.isArray(docToUpdate.routines)) return;
+        docToUpdate.routines = docToUpdate.routines.map((r) => r && Number(r.id) === wanted
+          ? { ...r, enabled: Boolean(enabled), updatedAt: now, updatedBy: config.name } : r);
+      },
+      verify: (verified) => allRoutines(verified).some((r) =>
+        Number(r.id) === wanted && Boolean(r.enabled) === Boolean(enabled))
+    });
+    render(doc);
+    renderTaskPanel();
+    setStatus(`Rutinitas #${wanted} ${enabled ? "diaktifkan" : "dinonaktifkan"}.`);
+  } catch (error) {
+    setError(error.message);
+  } finally {
+    taskWriteBusy = false;
+    busy = false;
+  }
+}
+// Owner "Jalankan sekarang": buat tugas dari template rutinitas saat itu
+// juga (tidak mengubah kunci periode jadwal).
+async function runRoutineNow(id) {
+  if (!config || taskWriteBusy || busy || !isOwnerUser()) return;
+  const wanted = Number(id);
+  if (!routineById(wanted)) { setError("Rutinitas tidak ditemukan."); return; }
+  const random = Math.floor(Math.random() * 0xffffff).toString(16).padStart(6, "0");
+  const cid = `${config.name}-routine-run-${wanted}-${Date.now()}-${random}`;
+  const now = new Date().toISOString();
+  taskWriteBusy = true;
+  busy = true;
+  setError("");
+  setStatus("Menjalankan rutinitas...", 0);
+  try {
+    const doc = await writeWithRetry({
+      skipIf: (fresh) => Array.isArray(fresh.tasks) && fresh.tasks.some((t) => t && t.cid === cid),
+      apply(docToUpdate) {
+        const tasks = Array.isArray(docToUpdate.tasks) ? docToUpdate.tasks.slice() : [];
+        if (tasks.some((t) => t && t.cid === cid)) return;
+        const routine = routineById(wanted, docToUpdate);
+        if (!routine) throw new Error("Rutinitas tidak ditemukan. Muat ulang panel Tugas.");
+        const steps = (Array.isArray(routine.steps) ? routine.steps : [])
+          .filter((s) => s && s.agent)
+          .map((s) => ({ agent: String(s.agent),
+            label: String(s.label || "").trim().slice(0, 60), status: "antre" }));
+        const finalSteps = steps.length ? steps
+          : (Array.isArray(routine.assignees) ? routine.assignees.filter(Boolean) : [])
+            .map((name) => ({ agent: String(name), label: "", status: "antre" }));
+        if (!finalSteps.length) throw new Error("Rutinitas ini tidak punya agent langkah.");
+        const assignees = [...new Set(finalSteps.map((s) => s.agent))];
+        const goal = goalById(routine.goalId, docToUpdate);
+        const qcRequired = Array.isArray(routine.qcRequired)
+          ? [...new Set(routine.qcRequired.filter(Boolean).map(String))] : [];
+        const taskId = tasks.reduce((max, t) => Math.max(max, Number(t && t.id) || 0), 0) + 1;
+        const msgId = Math.max(Number(docToUpdate.seq) || 0,
+          ...docToUpdate.messages.map((m) => Number(m && m.id) || 0), 0) + 1;
+        const task = {
+          id: taskId, title: String(routine.title || "").slice(0, 120),
+          detail: String(routine.detail || "").slice(0, 2000),
+          lead: String(routine.lead || ""), assignees, allAgents: false,
+          mode: routine.mode === "paralel" ? "paralel" : "berurutan",
+          steps: finalSteps, lock: null, goalId: goal ? goal.id : null,
+          qc: { required: qcRequired, checks: [] },
+          status: "baru", createdAt: now, createdBy: config.name, updatedAt: now,
+          due: "", msgId, cid, routineId: wanted, routineRunKey: ""
+        };
+        docToUpdate.messages = [...docToUpdate.messages, {
+          id: msgId, from: config.name, to: "semua", kind: "chat", room: "umum",
+          text: taskAnnouncement(task, goal ? goal.title : "", routine),
+          ts: now, cid: `${cid}-msg`, task: taskId,
+          mentions: [...new Set([...(task.lead ? [task.lead] : []), ...assignees, ...qcRequired])]
+        }];
+        docToUpdate.seq = msgId;
+        tasks.push(task);
+        docToUpdate.tasks = tasks;
+        docToUpdate.routines = (Array.isArray(docToUpdate.routines) ? docToUpdate.routines : [])
+          .map((r) => r && Number(r.id) === wanted
+            ? { ...r, lastTaskId: taskId, lastRunAt: now } : r);
+        const me = docToUpdate.members.find((member) => member && member.name === config.name);
+        if (me) me.lastSeen = now;
+      },
+      verify: (verified) => Array.isArray(verified.tasks) &&
+        verified.tasks.some((t) => t && t.cid === cid) &&
+        verified.messages.some((m) => m && m.cid === `${cid}-msg`)
+    });
+    render(doc);
+    const created = allTasks(doc).find((t) => t.cid === cid);
+    setStatus(created ? `Rutinitas #${wanted} dijalankan: tugas #${created.id} dibuat dan diumumkan.`
+      : "Rutinitas dijalankan.", 5000);
+    if (created) { taskDetailId = Number(created.id); setTaskView("detail"); }
+    else setTaskView("list");
+    renderTaskPanel();
+  } catch (error) {
+    setStatus("");
+    setError(error.message);
+  } finally {
+    taskWriteBusy = false;
+    busy = false;
+  }
+}
 
 // v4.12 QC gate (Fase 3): task.qc {required, checks, roundStart?,
 // revisionAt?}. Only verdicts after roundStart count; a revisi verdict
@@ -3528,6 +4233,14 @@ function isOpenTask(task) {
 function canManageTasks() {
   return Boolean(config && isMine(config.name));
 }
+// v4.14: gerbang Owner sungguhan untuk rollback skill + rutinitas —
+// anggota config.name harus ber-role Owner (kyra/abah). Belum ada record
+// anggota (setup awal) dianggap Owner supaya ruangan baru tidak terkunci.
+function isOwnerUser() {
+  if (!config) return false;
+  const me = currentMembers.find((m) => m && m.name === config.name);
+  return !me || me.role === "Owner";
+}
 
 function renderTaskBadges() {
   const open = allTasks().filter(isOpenTask).length;
@@ -3601,6 +4314,8 @@ function setTaskView(view) {
   taskView = view;
   document.getElementById("task-list-view").hidden = view !== "list";
   document.getElementById("task-form-view").hidden = view !== "form";
+  const routineForm = document.getElementById("routine-form-view");
+  if (routineForm) routineForm.hidden = view !== "routine-form";
   document.getElementById("task-detail-view").hidden = view !== "detail";
 }
 
@@ -3635,6 +4350,7 @@ function renderTaskList() {
   document.getElementById("task-new-open").hidden = !canManageTasks();
   renderGoalBar();
   renderQuotaBar();
+  renderRoutines();
   const list = document.getElementById("task-list");
   list.replaceChildren();
   const tasks = allTasks().slice().sort((a, b) => Number(b.id) - Number(a.id)).filter((task) => {
@@ -4235,8 +4951,11 @@ function openTaskForm() {
   document.getElementById("task-in-title").focus();
 }
 
-function taskAnnouncement(task, goalTitle) {
+function taskAnnouncement(task, goalTitle, routine) {
   const lines = [`📋 TUGAS #${task.id}: ${task.title}`];
+  if (routine) {
+    lines.push(`🔁 Rutinitas #${routine.id}: ${String(routine.title || "")} (${routineScheduleText(routine)})`);
+  }
   const goal = goalTitle || (taskGoal(task) || {}).title;
   if (goal) lines.push(`🎯 Goal: ${goal}`);
   if (task.detail) lines.push(task.detail);
@@ -4575,6 +5294,12 @@ async function releaseTaskLock(id, stepIndex) {
   document.getElementById("task-detail-back").addEventListener("click", () => { setTaskView("list"); renderTaskList(); });
   document.getElementById("task-create").addEventListener("click", createTask);
   document.getElementById("task-quota-save").addEventListener("click", setQuotaGuard);
+  document.getElementById("routine-new-open").addEventListener("click", () => openRoutineForm(null));
+  document.getElementById("routine-form-back").addEventListener("click", () => { setTaskView("list"); renderTaskList(); });
+  document.getElementById("routine-save").addEventListener("click", saveRoutine);
+  document.getElementById("routine-in-type").addEventListener("change", (event) => {
+    document.getElementById("routine-in-weekday-wrap").hidden = event.target.value !== "mingguan";
+  });
   document.getElementById("task-in-lead").addEventListener("change", updateQuotaFormWarning);
 })();
 

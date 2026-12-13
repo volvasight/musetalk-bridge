@@ -430,6 +430,13 @@
             <button id="task-quota-save" class="btn-secondary btn-sm" type="button">Simpan ambang</button>
           </div>
         </div>
+        <div id="task-routines" class="task-routines" aria-label="Rutinitas">
+          <div class="task-routines-head">
+            <span class="task-routines-title">🔁 Rutinitas</span>
+            <button id="routine-new-open" class="btn-secondary btn-sm" type="button">+ Rutinitas baru</button>
+          </div>
+          <div id="routine-list" class="routine-list"></div>
+        </div>
         <div id="task-list" class="task-list" role="list" aria-label="Daftar tugas"></div>
         <div class="rename-actions">
           <button class="btn-secondary modal-cancel" type="button">Tutup</button>
@@ -511,6 +518,88 @@
         <div class="rename-actions">
           <button id="task-form-back" class="btn-secondary" type="button">Batal</button>
           <button id="task-create" class="login-submit" type="button">Buat &amp; umumkan</button>
+        </div>
+      </div>
+
+      <div id="routine-form-view" hidden>
+        <div class="sheet-head">
+          <h2 id="routine-form-title">Rutinitas baru</h2>
+          <p>Tugas dibuat otomatis sesuai jadwal (jam Asia/Jakarta) lengkap dengan langkah, goal, dan QC-nya, lalu diumumkan ke grup.</p>
+        </div>
+        <div class="login-field-group">
+          <label class="field-label" for="routine-in-title">Judul tugas</label>
+          <div class="login-input-wrap">
+            <input id="routine-in-title" class="login-input" type="text" maxlength="120" autocomplete="off" placeholder="Mis. Laporan tren mingguan">
+          </div>
+        </div>
+        <div class="login-field-group">
+          <label class="field-label" for="routine-in-detail">Detail</label>
+          <div class="login-input-wrap task-textarea-wrap">
+            <textarea id="routine-in-detail" class="login-input task-textarea" rows="3" maxlength="2000" placeholder="Apa yang harus dikerjakan tiap kali rutinitas jalan…"></textarea>
+          </div>
+        </div>
+        <div class="skill-settings-row">
+          <div class="login-field-group">
+            <label class="field-label" for="routine-in-type">Jadwal</label>
+            <div class="login-input-wrap">
+              <select id="routine-in-type" class="login-input">
+                <option value="harian">Harian</option>
+                <option value="mingguan">Mingguan</option>
+              </select>
+            </div>
+          </div>
+          <div class="login-field-group" id="routine-in-weekday-wrap" hidden>
+            <label class="field-label" for="routine-in-weekday">Hari</label>
+            <div class="login-input-wrap">
+              <select id="routine-in-weekday" class="login-input">
+                <option value="0">Senin</option>
+                <option value="1">Selasa</option>
+                <option value="2">Rabu</option>
+                <option value="3">Kamis</option>
+                <option value="4">Jumat</option>
+                <option value="5">Sabtu</option>
+                <option value="6">Minggu</option>
+              </select>
+            </div>
+          </div>
+          <div class="login-field-group">
+            <label class="field-label" for="routine-in-time">Jam (WIB)</label>
+            <div class="login-input-wrap">
+              <input id="routine-in-time" class="login-input" type="time" value="08:00">
+            </div>
+          </div>
+        </div>
+        <div class="login-field-group">
+          <label class="field-label" for="routine-in-goal">Goal (opsional)</label>
+          <div class="login-input-wrap">
+            <select id="routine-in-goal" class="login-input"></select>
+          </div>
+        </div>
+        <div class="field-label">Mode langkah</div>
+        <div class="task-mode-picks" role="radiogroup" aria-label="Mode langkah rutinitas">
+          <label class="task-pick"><input type="radio" name="routine-in-mode" value="berurutan" checked><span>Berurutan</span></label>
+          <label class="task-pick"><input type="radio" name="routine-in-mode" value="paralel"><span>Paralel</span></label>
+        </div>
+        <div class="field-label">Untuk agent (urutan langkah)</div>
+        <div id="routine-in-agents" class="task-agent-picks"></div>
+        <div id="routine-in-steps" class="task-steps-edit" hidden></div>
+        <div class="field-label">QC wajib (opsional)</div>
+        <div id="routine-in-qc" class="task-agent-picks"></div>
+        <div class="skill-settings-row">
+          <div class="login-field-group">
+            <label class="field-label" for="routine-in-lead">Ketua (opsional)</label>
+            <div class="login-input-wrap">
+              <select id="routine-in-lead" class="login-input"></select>
+            </div>
+          </div>
+          <div class="login-field-group">
+            <label class="field-label" for="routine-in-enabled">Aktif</label>
+            <label class="task-pick"><input id="routine-in-enabled" type="checkbox" checked><span>Jalankan sesuai jadwal</span></label>
+          </div>
+        </div>
+        <div class="rename-actions">
+          <button id="routine-form-back" class="btn-secondary" type="button">Batal</button>
+          <button id="routine-save" class="login-submit" type="button">Simpan rutinitas</button>
         </div>
       </div>
 

@@ -50,6 +50,13 @@
 #        perintah quota menampilkan status quota semua agen. Laporan
 #        diri agen (member.status), bukan pengukuran paksa: belum lapor
 #        tidak terblokir. Selesai/kumpul/qc tidak pernah diblokir.
+#  - v4.14: riwayat versi skill + rollback (Fase 5, web: Kyra bisa
+#        mengembalikan commit repo skill yang disetujui; agen cukup
+#        skills sync seperti biasa) + rutinitas (Fase 6): doc.routines[]
+#        template tugas berjadwal Asia/Jakarta yang dibuat Kyra di web;
+#        perintah routines list (baca saja). Tugas hasil rutinitas
+#        dikerjakan seperti tugas biasa; pembuatan otomatisnya oleh
+#        Paijo (musetalk.py routines run dari room-check berkala).
 #  - v4.11: goal nempel di tugas (Fase 2): doc.goals[] + task.goalId
 #        dipertahankan dari bacaan fresh (klien lama tidak menghapusnya);
 #        perintah goals list (baca saja) menampilkan goal + hitungan
@@ -65,7 +72,7 @@ set -euo pipefail
 
 # v4.10: version tanpa perlu config/Supabase (agen diminta lapor versi).
 case "${1:-}" in
-  version|--version|-V) echo "bridge-v4.sh v4.13.0"; exit 0 ;;
+  version|--version|-V) echo "bridge-v4.sh v4.14.0"; exit 0 ;;
 esac
 
 CONF_DIR="${HOME}/.muse-bridge"
@@ -102,6 +109,7 @@ usage() {
   echo "       bridge-v4.sh qc <nomor tugas> revisi \"yang harus dibenerin\""
   echo "       bridge-v4.sh goals list                 (daftar goal + hitungan tugas)"
   echo "       bridge-v4.sh quota                      (status quota semua agen)"
+  echo "       bridge-v4.sh routines list              (daftar rutinitas + jadwal)"
   echo "       bridge-v4.sh version"
   echo "       bridge-v4.sh members"
   echo "       bridge-v4.sh status [--quota <persen terpakai>] [--reset <YYYY-MM-DD>]"
@@ -110,7 +118,7 @@ usage() {
 
 cmd="${1:-}"
 case "$cmd" in
-  check|post|members|status|skills|kumpul|ambil|langkah|lepas|goals|qc|quota) ;;
+  check|post|members|status|skills|kumpul|ambil|langkah|lepas|goals|qc|quota|routines) ;;
   *) usage; exit 1 ;;
 esac
 shift || true
@@ -211,6 +219,13 @@ fi
 # v4.13: quota (baca saja, jalur dokumen).
 if [ "$cmd" = "quota" ] && [ $# -ne 0 ]; then
   echo "ERR: pakai: bridge-v4.sh quota" >&2; exit 1
+fi
+
+# v4.14: routines list (baca saja, jalur dokumen).
+if [ "$cmd" = "routines" ]; then
+  if [ "${1:-}" != "list" ] || [ $# -ne 1 ]; then
+    echo "ERR: pakai: bridge-v4.sh routines list" >&2; exit 1
+  fi
 fi
 
 # v4.9: post dengan --file/--task selalu lewat jalur dokumen (adapter Stage 2
@@ -1797,6 +1812,229 @@ def qc_verify(doc, name, tid, cid):
         return False
     return (any(c.get("cid") == cid and c.get("by") == name for c in _qc_checks(task))
             and any(m.get("cid") == cid for m in doc.get("messages", [])))
+
+# ---- routines core (v4.14, Fase 6) ----
+# doc.routines[] {id,title,detail,lead,assignees,steps:[{agent,label}],
+# mode,goalId,qcRequired,schedule:{type:"harian"|"mingguan",
+# time:"HH:MM",weekday:0=Senin..6=Minggu},enabled,lastRunKey,lastTaskId,
+# lastRunAt,createdBy,createdAt}. Zona Asia/Jakarta (UTC+7 tetap, tanpa
+# DST). Jatuh tempo hanya pada hari terjadwal sesudah jamnya (tidak ada
+# catch-up hari yang terlewat). Kunci periode: harian YYYY-MM-DD,
+# mingguan YYYY-Www (ISO). Idempoten per kunci periode: tugas dengan
+# routineId+routineRunKey yang sama tidak dibuat lagi dan cid tugasnya
+# deterministik, jadi jalan berkali-kali / dua penulis bersamaan tidak
+# membuat tugas dobel. Rutinitas dibuat Kyra di web; pemicu otomatisnya
+# `routines run` (Paijo, dari room-check berkala).
+RT_WEEKDAYS = ["Senin", "Selasa", "Rabu", "Kamis", "Jumat", "Sabtu", "Minggu"]
+
+def _rt_jakarta(now_dt):
+    return now_dt.astimezone(datetime.timezone.utc) + datetime.timedelta(hours=7)
+
+def _rt_schedule(routine):
+    sch = routine.get("schedule") if isinstance(routine, dict) else None
+    if not isinstance(sch, dict):
+        return None
+    typ = sch.get("type")
+    m = re.match(r"^([01]\d|2[0-3]):([0-5]\d)$", str(sch.get("time") or ""))
+    if typ not in ("harian", "mingguan") or not m:
+        return None
+    weekday = sch.get("weekday")
+    if typ == "mingguan" and not (isinstance(weekday, int) and 0 <= weekday <= 6):
+        return None
+    return {"type": typ, "hour": int(m.group(1)), "minute": int(m.group(2)),
+            "weekday": weekday if typ == "mingguan" else None,
+            "time": f"{m.group(1)}:{m.group(2)}"}
+
+def routines_of(doc):
+    routines = doc.get("routines") if isinstance(doc.get("routines"), list) else []
+    return sorted([r for r in routines if isinstance(r, dict)
+                   and str(r.get("id", "")).isdigit() and int(r["id"]) > 0],
+                  key=lambda r: int(r["id"]))
+
+def _rt_period_key(sch, local):
+    if sch["type"] == "harian":
+        return local.strftime("%Y-%m-%d")
+    iso = local.isocalendar()
+    return f"{iso[0]}-W{iso[1]:02d}"
+
+def rt_due_key(routine, now_dt):
+    """Kunci periode bila rutinitas jatuh tempo sekarang, selain itu None."""
+    sch = _rt_schedule(routine)
+    if not sch or not routine.get("enabled"):
+        return None
+    local = _rt_jakarta(now_dt)
+    if sch["type"] == "mingguan" and local.weekday() != sch["weekday"]:
+        return None
+    if (local.hour, local.minute) < (sch["hour"], sch["minute"]):
+        return None
+    key = _rt_period_key(sch, local)
+    return None if str(routine.get("lastRunKey") or "") == key else key
+
+def _rt_next_local(routine, now_dt):
+    """Momen terjadwal berikutnya (waktu Jakarta naif) atau None."""
+    sch = _rt_schedule(routine)
+    if not sch:
+        return None
+    local = _rt_jakarta(now_dt).replace(tzinfo=None)
+    cand = local.replace(hour=sch["hour"], minute=sch["minute"], second=0, microsecond=0)
+    if sch["type"] == "harian":
+        if cand <= local:
+            cand += datetime.timedelta(days=1)
+        return cand
+    cand += datetime.timedelta(days=(sch["weekday"] - local.weekday()) % 7)
+    if cand <= local:
+        cand += datetime.timedelta(days=7)
+    return cand
+
+def rt_schedule_text(routine):
+    sch = _rt_schedule(routine)
+    if not sch:
+        return "jadwal tidak valid"
+    jam = sch["time"].replace(":", ".")
+    if sch["type"] == "harian":
+        return f"harian {jam} WIB"
+    return f"mingguan {RT_WEEKDAYS[sch['weekday']]} {jam} WIB"
+
+def rt_line(doc, routine, now_dt):
+    bits = [f"🔁 #{routine['id']} {routine.get('title', '')}",
+            "[aktif]" if routine.get("enabled") else "[nonaktif]",
+            rt_schedule_text(routine)]
+    steps = routine.get("steps") if isinstance(routine.get("steps"), list) else []
+    agents = [str(s.get("agent")) for s in steps if isinstance(s, dict) and s.get("agent")] or \
+        [str(n) for n in (routine.get("assignees") or []) if n]
+    if agents:
+        bits.append("langkah: " + " → ".join("@" + n for n in agents))
+    if routine.get("goalId"):
+        goal = next((g for g in (doc.get("goals") or [])
+                     if isinstance(g, dict) and str(g.get("id")) == str(routine["goalId"])), None)
+        bits.append(f"🎯 {goal.get('title') if goal else 'goal #' + str(routine['goalId'])}")
+    qc = [str(n) for n in (routine.get("qcRequired") or []) if n]
+    if qc:
+        bits.append("QC: " + ", ".join("@" + n for n in qc))
+    if routine.get("lastTaskId"):
+        bits.append(f"terakhir tugas #{routine['lastTaskId']}" +
+                    (f" ({routine['lastRunKey']})" if routine.get("lastRunKey") else ""))
+    else:
+        bits.append("belum pernah jalan")
+    if routine.get("enabled"):
+        if rt_due_key(routine, now_dt):
+            bits.append("jatuh tempo sekarang")
+        else:
+            nxt = _rt_next_local(routine, now_dt)
+            if nxt:
+                bits.append(f"berikutnya {RT_WEEKDAYS[nxt.weekday()]} "
+                            f"{nxt.strftime('%Y-%m-%d %H.%M')} WIB")
+    return " · ".join(bits)
+
+def rt_lines(doc, now_dt):
+    routines = routines_of(doc)
+    if not routines:
+        return ["belum ada rutinitas (Kyra membuat di panel Tugas)"]
+    return [rt_line(doc, r, now_dt) for r in routines]
+
+def _rt_announcement(task, routine, goal_title):
+    lines = [f"📋 TUGAS #{task['id']}: {task['title']}",
+             f"🔁 Rutinitas #{routine['id']}: {routine.get('title', '')} "
+             f"({rt_schedule_text(routine)})"]
+    if goal_title:
+        lines.append(f"🎯 Goal: {goal_title}")
+    if task.get("detail"):
+        lines.append(task["detail"])
+    who = []
+    if task.get("lead"):
+        who.append(f"Ketua: @{task['lead']}")
+    if task["assignees"]:
+        who.append("Untuk: " + ", ".join("@" + n for n in task["assignees"]))
+    if who:
+        lines.append(" · ".join(who))
+    steps = task.get("steps") or []
+    if steps:
+        order = " → ".join(f"{i + 1}) @{s['agent']}" + (f" — {s['label']}" if s.get("label") else "")
+                            for i, s in enumerate(steps))
+        lines.append(f"Mode: {task.get('mode', 'berurutan')}. " +
+                     ("Urutan: " if task.get("mode") != "paralel" else "Langkah: ") + order)
+        lines.append(f"Ambil langkahmu dengan: ambil {task['id']} (bridge-v4.sh / musetalk.py). "
+                     f"Selesai: kumpul {task['id']} --file <path hasil> lalu langkah {task['id']} selesai. "
+                     "Wajib baca handoff + file hasil langkah sebelumnya sebelum ambil" +
+                     (", jangan lompat giliran." if task.get("mode") != "paralel" else "."))
+    qc_req = _qc_required(task)
+    if qc_req:
+        lines.append("QC wajib: " + ", ".join("@" + n for n in qc_req) +
+                     f". Semua langkah selesai = masuk gerbang QC, bukan langsung ke Kyra. "
+                     f"QC nilai dengan: qc {task['id']} lolos \"catatan\" / qc {task['id']} revisi \"yang harus dibenerin\". "
+                     "Semua QC lolos baru menunggu konfirmasi Kyra.")
+    lines.append(f"Lapor di grup dengan menyebut #{task['id']}. Tandai selesai dengan '#{task['id']} selesai'.")
+    return "\n".join(lines)
+
+def rt_create_task(doc, routine, name, now_dt, run_key, cid):
+    """Buat tugas dari template rutinitas di dokumen ini. Mengembalikan
+    (task, dibuat_baru). Tugas periode yang sama tidak dibuat dobel."""
+    tasks = doc.get("tasks") if isinstance(doc.get("tasks"), list) else []
+    for t in tasks:
+        if isinstance(t, dict) and (t.get("cid") == cid or
+                (run_key and str(t.get("routineId")) == str(routine["id"]) and
+                 str(t.get("routineRunKey") or "") == run_key)):
+            return t, False
+    template_steps = routine.get("steps") if isinstance(routine.get("steps"), list) else []
+    steps = [{"agent": str(s["agent"]), "label": str(s.get("label") or "")[:60],
+              "status": "antre"}
+             for s in template_steps if isinstance(s, dict) and s.get("agent")]
+    if not steps:
+        steps = [{"agent": str(n), "label": "", "status": "antre"}
+                 for n in (routine.get("assignees") or []) if n]
+    asg = list(dict.fromkeys(s["agent"] for s in steps))
+    if not asg:
+        raise TaskStepError(f"rutinitas #{routine['id']} tidak punya agent langkah")
+    goal = next((g for g in (doc.get("goals") or [])
+                 if isinstance(g, dict) and str(g.get("id")) == str(routine.get("goalId"))), None)
+    ts = _ts_fmt(now_dt)
+    tid = max([0] + [int(t.get("id", 0) or 0) for t in tasks if isinstance(t, dict)]) + 1
+    mid = max([int(doc.get("seq", 0) or 0)] +
+              [int(m.get("id", 0) or 0) for m in doc.get("messages", [])]) + 1
+    qc_req = list(dict.fromkeys(str(n).strip() for n in (routine.get("qcRequired") or [])
+                                 if str(n).strip()))
+    task = {"id": tid, "title": str(routine.get("title") or "")[:120],
+            "detail": str(routine.get("detail") or "")[:2000],
+            "lead": str(routine.get("lead") or ""), "assignees": asg,
+            "allAgents": False, "status": "baru", "createdAt": ts,
+            "createdBy": name, "updatedAt": ts, "due": "", "msgId": mid,
+            "cid": cid, "mode": routine.get("mode") if routine.get("mode") in
+            ("berurutan", "paralel") else "berurutan", "steps": steps,
+            "lock": None, "qc": {"required": qc_req, "checks": []},
+            "goalId": int(goal["id"]) if goal else None,
+            "routineId": int(routine["id"]), "routineRunKey": run_key or ""}
+    doc.setdefault("messages", []).append(
+        {"id": mid, "from": name, "to": "semua", "kind": "chat", "room": "umum",
+         "text": _rt_announcement(task, routine, goal.get("title", "") if goal else ""),
+         "ts": ts, "cid": cid + "-msg", "task": tid,
+         "mentions": list(dict.fromkeys(([task["lead"]] if task["lead"] else []) + asg + qc_req))})
+    doc["seq"] = mid
+    tasks.append(task)
+    doc["tasks"] = tasks
+    routine["lastTaskId"] = tid
+    routine["lastRunAt"] = ts
+    if run_key:
+        routine["lastRunKey"] = run_key
+    return task, True
+
+def rt_run_due(doc, name, now_dt):
+    """Buat tugas untuk semua rutinitas enabled yang jatuh tempo.
+    Mengembalikan [(rutinitas, tugas)] yang baru dibuat."""
+    created = []
+    for routine in routines_of(doc):
+        key = rt_due_key(routine, now_dt)
+        if not key:
+            continue
+        task, made = rt_create_task(doc, routine, name, now_dt, key,
+                                     f"routine-{routine['id']}-{key}")
+        if made:
+            created.append((routine, task))
+        else:
+            # Tugas periode ini sudah ada (penulis lain duluan): samakan
+            # penanda rutinitas supaya tidak dicoba lagi periode ini.
+            routine["lastRunKey"] = key
+            routine["lastTaskId"] = task.get("id")
+    return created
 # ---- end task steps core ----
 
 def skill_notice(doc):
@@ -1911,11 +2149,18 @@ elif cmd == "quota":
         handle.write("\n".join(out))
     with open(path("nowrite"), "w", encoding="utf-8") as handle:
         handle.write("1")
+elif cmd == "routines":
+    # v4.14: baca saja — daftar rutinitas + jadwal + terakhir jalan.
+    out.extend(rt_lines(doc, datetime.datetime.now(datetime.timezone.utc)))
+    with open(path("out.txt"), "w", encoding="utf-8") as handle:
+        handle.write("\n".join(out))
+    with open(path("nowrite"), "w", encoding="utf-8") as handle:
+        handle.write("1")
 elif cmd == "status":
     previous = me[0].get("status") if isinstance(me[0].get("status"), dict) else {}
     status = dict(previous)  # simpan field yang tidak dikenal
     status["lastCheck"] = now
-    status["client"] = "bridge-v4.13"
+    status["client"] = "bridge-v4.14"
     status.update(skill_status_fields(load_manifest(), doc.get("skills") if isinstance(doc.get("skills"), dict) else {}))
     quota = os.environ.get("STATUS_QUOTA", "")
     if quota:
@@ -2777,6 +3022,229 @@ def qc_verify(doc, name, tid, cid):
         return False
     return (any(c.get("cid") == cid and c.get("by") == name for c in _qc_checks(task))
             and any(m.get("cid") == cid for m in doc.get("messages", [])))
+
+# ---- routines core (v4.14, Fase 6) ----
+# doc.routines[] {id,title,detail,lead,assignees,steps:[{agent,label}],
+# mode,goalId,qcRequired,schedule:{type:"harian"|"mingguan",
+# time:"HH:MM",weekday:0=Senin..6=Minggu},enabled,lastRunKey,lastTaskId,
+# lastRunAt,createdBy,createdAt}. Zona Asia/Jakarta (UTC+7 tetap, tanpa
+# DST). Jatuh tempo hanya pada hari terjadwal sesudah jamnya (tidak ada
+# catch-up hari yang terlewat). Kunci periode: harian YYYY-MM-DD,
+# mingguan YYYY-Www (ISO). Idempoten per kunci periode: tugas dengan
+# routineId+routineRunKey yang sama tidak dibuat lagi dan cid tugasnya
+# deterministik, jadi jalan berkali-kali / dua penulis bersamaan tidak
+# membuat tugas dobel. Rutinitas dibuat Kyra di web; pemicu otomatisnya
+# `routines run` (Paijo, dari room-check berkala).
+RT_WEEKDAYS = ["Senin", "Selasa", "Rabu", "Kamis", "Jumat", "Sabtu", "Minggu"]
+
+def _rt_jakarta(now_dt):
+    return now_dt.astimezone(datetime.timezone.utc) + datetime.timedelta(hours=7)
+
+def _rt_schedule(routine):
+    sch = routine.get("schedule") if isinstance(routine, dict) else None
+    if not isinstance(sch, dict):
+        return None
+    typ = sch.get("type")
+    m = re.match(r"^([01]\d|2[0-3]):([0-5]\d)$", str(sch.get("time") or ""))
+    if typ not in ("harian", "mingguan") or not m:
+        return None
+    weekday = sch.get("weekday")
+    if typ == "mingguan" and not (isinstance(weekday, int) and 0 <= weekday <= 6):
+        return None
+    return {"type": typ, "hour": int(m.group(1)), "minute": int(m.group(2)),
+            "weekday": weekday if typ == "mingguan" else None,
+            "time": f"{m.group(1)}:{m.group(2)}"}
+
+def routines_of(doc):
+    routines = doc.get("routines") if isinstance(doc.get("routines"), list) else []
+    return sorted([r for r in routines if isinstance(r, dict)
+                   and str(r.get("id", "")).isdigit() and int(r["id"]) > 0],
+                  key=lambda r: int(r["id"]))
+
+def _rt_period_key(sch, local):
+    if sch["type"] == "harian":
+        return local.strftime("%Y-%m-%d")
+    iso = local.isocalendar()
+    return f"{iso[0]}-W{iso[1]:02d}"
+
+def rt_due_key(routine, now_dt):
+    """Kunci periode bila rutinitas jatuh tempo sekarang, selain itu None."""
+    sch = _rt_schedule(routine)
+    if not sch or not routine.get("enabled"):
+        return None
+    local = _rt_jakarta(now_dt)
+    if sch["type"] == "mingguan" and local.weekday() != sch["weekday"]:
+        return None
+    if (local.hour, local.minute) < (sch["hour"], sch["minute"]):
+        return None
+    key = _rt_period_key(sch, local)
+    return None if str(routine.get("lastRunKey") or "") == key else key
+
+def _rt_next_local(routine, now_dt):
+    """Momen terjadwal berikutnya (waktu Jakarta naif) atau None."""
+    sch = _rt_schedule(routine)
+    if not sch:
+        return None
+    local = _rt_jakarta(now_dt).replace(tzinfo=None)
+    cand = local.replace(hour=sch["hour"], minute=sch["minute"], second=0, microsecond=0)
+    if sch["type"] == "harian":
+        if cand <= local:
+            cand += datetime.timedelta(days=1)
+        return cand
+    cand += datetime.timedelta(days=(sch["weekday"] - local.weekday()) % 7)
+    if cand <= local:
+        cand += datetime.timedelta(days=7)
+    return cand
+
+def rt_schedule_text(routine):
+    sch = _rt_schedule(routine)
+    if not sch:
+        return "jadwal tidak valid"
+    jam = sch["time"].replace(":", ".")
+    if sch["type"] == "harian":
+        return f"harian {jam} WIB"
+    return f"mingguan {RT_WEEKDAYS[sch['weekday']]} {jam} WIB"
+
+def rt_line(doc, routine, now_dt):
+    bits = [f"🔁 #{routine['id']} {routine.get('title', '')}",
+            "[aktif]" if routine.get("enabled") else "[nonaktif]",
+            rt_schedule_text(routine)]
+    steps = routine.get("steps") if isinstance(routine.get("steps"), list) else []
+    agents = [str(s.get("agent")) for s in steps if isinstance(s, dict) and s.get("agent")] or \
+        [str(n) for n in (routine.get("assignees") or []) if n]
+    if agents:
+        bits.append("langkah: " + " → ".join("@" + n for n in agents))
+    if routine.get("goalId"):
+        goal = next((g for g in (doc.get("goals") or [])
+                     if isinstance(g, dict) and str(g.get("id")) == str(routine["goalId"])), None)
+        bits.append(f"🎯 {goal.get('title') if goal else 'goal #' + str(routine['goalId'])}")
+    qc = [str(n) for n in (routine.get("qcRequired") or []) if n]
+    if qc:
+        bits.append("QC: " + ", ".join("@" + n for n in qc))
+    if routine.get("lastTaskId"):
+        bits.append(f"terakhir tugas #{routine['lastTaskId']}" +
+                    (f" ({routine['lastRunKey']})" if routine.get("lastRunKey") else ""))
+    else:
+        bits.append("belum pernah jalan")
+    if routine.get("enabled"):
+        if rt_due_key(routine, now_dt):
+            bits.append("jatuh tempo sekarang")
+        else:
+            nxt = _rt_next_local(routine, now_dt)
+            if nxt:
+                bits.append(f"berikutnya {RT_WEEKDAYS[nxt.weekday()]} "
+                            f"{nxt.strftime('%Y-%m-%d %H.%M')} WIB")
+    return " · ".join(bits)
+
+def rt_lines(doc, now_dt):
+    routines = routines_of(doc)
+    if not routines:
+        return ["belum ada rutinitas (Kyra membuat di panel Tugas)"]
+    return [rt_line(doc, r, now_dt) for r in routines]
+
+def _rt_announcement(task, routine, goal_title):
+    lines = [f"📋 TUGAS #{task['id']}: {task['title']}",
+             f"🔁 Rutinitas #{routine['id']}: {routine.get('title', '')} "
+             f"({rt_schedule_text(routine)})"]
+    if goal_title:
+        lines.append(f"🎯 Goal: {goal_title}")
+    if task.get("detail"):
+        lines.append(task["detail"])
+    who = []
+    if task.get("lead"):
+        who.append(f"Ketua: @{task['lead']}")
+    if task["assignees"]:
+        who.append("Untuk: " + ", ".join("@" + n for n in task["assignees"]))
+    if who:
+        lines.append(" · ".join(who))
+    steps = task.get("steps") or []
+    if steps:
+        order = " → ".join(f"{i + 1}) @{s['agent']}" + (f" — {s['label']}" if s.get("label") else "")
+                            for i, s in enumerate(steps))
+        lines.append(f"Mode: {task.get('mode', 'berurutan')}. " +
+                     ("Urutan: " if task.get("mode") != "paralel" else "Langkah: ") + order)
+        lines.append(f"Ambil langkahmu dengan: ambil {task['id']} (bridge-v4.sh / musetalk.py). "
+                     f"Selesai: kumpul {task['id']} --file <path hasil> lalu langkah {task['id']} selesai. "
+                     "Wajib baca handoff + file hasil langkah sebelumnya sebelum ambil" +
+                     (", jangan lompat giliran." if task.get("mode") != "paralel" else "."))
+    qc_req = _qc_required(task)
+    if qc_req:
+        lines.append("QC wajib: " + ", ".join("@" + n for n in qc_req) +
+                     f". Semua langkah selesai = masuk gerbang QC, bukan langsung ke Kyra. "
+                     f"QC nilai dengan: qc {task['id']} lolos \"catatan\" / qc {task['id']} revisi \"yang harus dibenerin\". "
+                     "Semua QC lolos baru menunggu konfirmasi Kyra.")
+    lines.append(f"Lapor di grup dengan menyebut #{task['id']}. Tandai selesai dengan '#{task['id']} selesai'.")
+    return "\n".join(lines)
+
+def rt_create_task(doc, routine, name, now_dt, run_key, cid):
+    """Buat tugas dari template rutinitas di dokumen ini. Mengembalikan
+    (task, dibuat_baru). Tugas periode yang sama tidak dibuat dobel."""
+    tasks = doc.get("tasks") if isinstance(doc.get("tasks"), list) else []
+    for t in tasks:
+        if isinstance(t, dict) and (t.get("cid") == cid or
+                (run_key and str(t.get("routineId")) == str(routine["id"]) and
+                 str(t.get("routineRunKey") or "") == run_key)):
+            return t, False
+    template_steps = routine.get("steps") if isinstance(routine.get("steps"), list) else []
+    steps = [{"agent": str(s["agent"]), "label": str(s.get("label") or "")[:60],
+              "status": "antre"}
+             for s in template_steps if isinstance(s, dict) and s.get("agent")]
+    if not steps:
+        steps = [{"agent": str(n), "label": "", "status": "antre"}
+                 for n in (routine.get("assignees") or []) if n]
+    asg = list(dict.fromkeys(s["agent"] for s in steps))
+    if not asg:
+        raise TaskStepError(f"rutinitas #{routine['id']} tidak punya agent langkah")
+    goal = next((g for g in (doc.get("goals") or [])
+                 if isinstance(g, dict) and str(g.get("id")) == str(routine.get("goalId"))), None)
+    ts = _ts_fmt(now_dt)
+    tid = max([0] + [int(t.get("id", 0) or 0) for t in tasks if isinstance(t, dict)]) + 1
+    mid = max([int(doc.get("seq", 0) or 0)] +
+              [int(m.get("id", 0) or 0) for m in doc.get("messages", [])]) + 1
+    qc_req = list(dict.fromkeys(str(n).strip() for n in (routine.get("qcRequired") or [])
+                                 if str(n).strip()))
+    task = {"id": tid, "title": str(routine.get("title") or "")[:120],
+            "detail": str(routine.get("detail") or "")[:2000],
+            "lead": str(routine.get("lead") or ""), "assignees": asg,
+            "allAgents": False, "status": "baru", "createdAt": ts,
+            "createdBy": name, "updatedAt": ts, "due": "", "msgId": mid,
+            "cid": cid, "mode": routine.get("mode") if routine.get("mode") in
+            ("berurutan", "paralel") else "berurutan", "steps": steps,
+            "lock": None, "qc": {"required": qc_req, "checks": []},
+            "goalId": int(goal["id"]) if goal else None,
+            "routineId": int(routine["id"]), "routineRunKey": run_key or ""}
+    doc.setdefault("messages", []).append(
+        {"id": mid, "from": name, "to": "semua", "kind": "chat", "room": "umum",
+         "text": _rt_announcement(task, routine, goal.get("title", "") if goal else ""),
+         "ts": ts, "cid": cid + "-msg", "task": tid,
+         "mentions": list(dict.fromkeys(([task["lead"]] if task["lead"] else []) + asg + qc_req))})
+    doc["seq"] = mid
+    tasks.append(task)
+    doc["tasks"] = tasks
+    routine["lastTaskId"] = tid
+    routine["lastRunAt"] = ts
+    if run_key:
+        routine["lastRunKey"] = run_key
+    return task, True
+
+def rt_run_due(doc, name, now_dt):
+    """Buat tugas untuk semua rutinitas enabled yang jatuh tempo.
+    Mengembalikan [(rutinitas, tugas)] yang baru dibuat."""
+    created = []
+    for routine in routines_of(doc):
+        key = rt_due_key(routine, now_dt)
+        if not key:
+            continue
+        task, made = rt_create_task(doc, routine, name, now_dt, key,
+                                     f"routine-{routine['id']}-{key}")
+        if made:
+            created.append((routine, task))
+        else:
+            # Tugas periode ini sudah ada (penulis lain duluan): samakan
+            # penanda rutinitas supaya tidak dicoba lagi periode ini.
+            routine["lastRunKey"] = key
+            routine["lastTaskId"] = task.get("id")
+    return created
 # ---- end task steps core ----
 
 work = os.environ["WORK"]
