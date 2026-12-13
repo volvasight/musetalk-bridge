@@ -30,6 +30,15 @@
 #        unduh per berkas dari raw.githubusercontent.com, jadi tidak
 #        kena batas 60/jam api.github.com tanpa login. Daftar berkas
 #        lama (sebelum v4.9.4) tetap lewat api.github.com sekali.
+#  - v4.10: tugas berlangkah (Fase 0+1): doc.schemaVersion=2 di setiap
+#        penulisan + field tak dikenal dari bacaan fresh dipertahankan;
+#        perintah ambil N / langkah N selesai / lepas N / version.
+#        Berurutan: hanya agen langkah antre pertama, kunci 60 menit
+#        (laporan post --task/kumpul dari pemegang memperpanjang);
+#        paralel: langkahku bisa diambil kapan saja, lock tetap null.
+#        langkah selesai wajib file hasil terkumpul (kumpul N --file).
+#        Mutasi diterapkan ulang ke bacaan fresh + verifikasi sesudah
+#        tulis, pesan grup satu tulisan dengan mutasi tugas.
 #
 # ~/.muse-bridge/config berisi: SB_URL, NAME, TOKEN, dan SALAH SATU dari
 #   MUSE_CONNECTION="custom.musetalk"   (disarankan untuk agent Muse)
@@ -37,6 +46,11 @@
 # Opsional: SKILL_OWNERS="volvasight" (pemilik repo skill yang diizinkan di sisi
 # agent), SKILLS_DIR, HEARTBEAT_SEC.
 set -euo pipefail
+
+# v4.10: version tanpa perlu config/Supabase (agen diminta lapor versi).
+case "${1:-}" in
+  version|--version|-V) echo "bridge-v4.sh v4.10.0"; exit 0 ;;
+esac
 
 CONF_DIR="${HOME}/.muse-bridge"
 CONF="${BRIDGE_CONFIG:-$CONF_DIR/config}"
@@ -65,6 +79,10 @@ usage() {
   echo "       bridge-v4.sh post [--task <nomor>] [--file <path>] semua [teks]"
   echo "       bridge-v4.sh kumpul <nomor tugas> [--file <path>]... [catatan/link]"
   echo "                (kumpulkan hasil tugas; tiap file maks 10 MB)"
+  echo "       bridge-v4.sh ambil <nomor tugas>          (klaim langkahku)"
+  echo "       bridge-v4.sh langkah <nomor tugas> selesai (wajib kumpul file dulu)"
+  echo "       bridge-v4.sh lepas <nomor tugas>           (lepas kunci/langkahku)"
+  echo "       bridge-v4.sh version"
   echo "       bridge-v4.sh members"
   echo "       bridge-v4.sh status [--quota <persen terpakai>] [--reset <YYYY-MM-DD>]"
   echo "       bridge-v4.sh skills sync | skills list"
@@ -72,7 +90,7 @@ usage() {
 
 cmd="${1:-}"
 case "$cmd" in
-  check|post|members|status|skills|kumpul) ;;
+  check|post|members|status|skills|kumpul|ambil|langkah|lepas) ;;
   *) usage; exit 1 ;;
 esac
 shift || true
@@ -128,6 +146,26 @@ if [ "$cmd" = "kumpul" ]; then
   done
   exit 0
 fi
+
+# v4.10: ambil N / langkah N selesai / lepas N (jalur dokumen saja).
+TASK_ACTION=""
+TASK_NO=""
+case "$cmd" in
+  ambil|lepas)
+    TASK_ACTION="$cmd"
+    TASK_NO="${1:-}"
+    if ! [[ "$TASK_NO" =~ ^[0-9]+$ ]] || [ $# -ne 1 ]; then
+      echo "ERR: pakai: bridge-v4.sh $cmd <nomor tugas>" >&2; exit 1
+    fi
+    ;;
+  langkah)
+    TASK_ACTION="selesai"
+    TASK_NO="${1:-}"
+    if ! [[ "$TASK_NO" =~ ^[0-9]+$ ]] || [ "${2:-}" != "selesai" ] || [ $# -ne 2 ]; then
+      echo "ERR: pakai: bridge-v4.sh langkah <nomor tugas> selesai" >&2; exit 1
+    fi
+    ;;
+esac
 
 # v4.9: post dengan --file/--task selalu lewat jalur dokumen (adapter Stage 2
 # belum mengenal lampiran/tugas).
@@ -236,6 +274,17 @@ api_put() {
   fi
 }
 
+# v4.10: bila pesan sukses langkah sudah terlanjur masuk grup tapi keadaan
+# tugas tertimpa penulis lain (kalah race), kirim koreksi supaya grup tidak
+# terkecoh. Best effort, sekali saja.
+post_correction() {
+  if [ -n "$TASK_ACTION" ] && [ -f "$WORK/cid-present.txt" ] && [ "${BRIDGE_CORRECTION:-}" != "1" ]; then
+    BRIDGE_CORRECTION=1 "$0" post --task "$TASK_NO" semua \
+      "#$TASK_NO ⚠ pesan langkah @$NAME sebelumnya tidak berlaku (kalah race); ikuti keadaan tugas terbaru di panel." \
+      >/dev/null 2>&1 || true
+  fi
+}
+
 # Tanda hadir paling sering tiap HEARTBEAT_SEC, supaya web bisa menampilkan
 # "online" tanpa menulis dokumen di setiap check.
 heartbeat_if_stale() {
@@ -301,6 +350,12 @@ fi
 
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
+
+# v4.10: cid pesan langkah dibuat sekali, dipakai ulang semua retry.
+if [ -n "$TASK_ACTION" ]; then
+  NAME="$NAME" python3 -c 'import os,random,time; n=os.environ["NAME"]; print(f"{n}-step-{int(time.time()*1000)}-{random.randint(0,0xffffff):06x}")' \
+    > "$WORK/cid.txt"
+fi
 
 # ---------- v4: skills (sync / list) ----------
 if [ "$cmd" = "skills" ]; then
@@ -761,10 +816,11 @@ fi
 
 attempt=1
 while [ "$attempt" -le 5 ]; do
-  rm -f "$WORK/abort" "$WORK/nowrite" "$WORK/out.txt" "$WORK/patch.json"
+  rm -f "$WORK/abort" "$WORK/nowrite" "$WORK/out.txt" "$WORK/patch.json" "$WORK/verify-task.json" "$WORK/holder.txt" "$WORK/cid-present.txt"
   api_get > "$WORK/raw.json"
 
   NAME="$NAME" TOKEN="$TOKEN" STATE="$STATE" CMD="$cmd" WORK="$WORK" \
+    TASK_ACTION="$TASK_ACTION" TASK_NO="$TASK_NO" ATTEMPT="$attempt" \
     STATUS_QUOTA="$STATUS_QUOTA" STATUS_RESET="$STATUS_RESET" SKILLS_MANIFEST="$SKILLS_MANIFEST" python3 <<'PYEOF'
 import datetime
 import json
@@ -1003,6 +1059,366 @@ def skill_sync(cfg, name, gh, gh_api, gh_raw, skills_dir, manifest_path, local_o
     return man
 # ---- end multi-repo skills core ----
 
+# ---- task steps core (v4.10) ----
+# Identical in bridge-v4.sh and musetalk.py (like the skills core). Pure doc
+# mutation: callers read fresh, apply here (preconditions re-checked on the
+# fresh doc), write once (task mutation + group message in the same doc),
+# then read back and verify. Task shape: mode "berurutan"|"paralel",
+# steps [{agent,label,status:antre|jalan|selesai,claimedAt?,doneAt?}],
+# lock null|{holder,since,expiresAt}. Sequential lock expires after 60 min
+# without a report; parallel tasks keep lock null (holders = running steps).
+class TaskStepError(Exception):
+    pass
+
+TS_LOCK_MIN = 60
+
+def _ts_parse(s):
+    try:
+        return datetime.datetime.strptime(str(s), "%Y-%m-%dT%H:%M:%SZ").replace(
+            tzinfo=datetime.timezone.utc)
+    except Exception:
+        return None
+
+def _ts_fmt(dt):
+    return dt.astimezone(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+def _ts_wib(dt):
+    return (dt.astimezone(datetime.timezone.utc) + datetime.timedelta(hours=7)).strftime("%H.%M WIB")
+
+def ts_schema(doc):
+    try:
+        cur = int(doc.get("schemaVersion") or 0)
+    except Exception:
+        cur = 0
+    doc["schemaVersion"] = max(cur, 2)
+    return doc
+
+def _ts_task(doc, tid):
+    for t in (doc.get("tasks") if isinstance(doc.get("tasks"), list) else []):
+        if isinstance(t, dict):
+            try:
+                if int(t.get("id")) == int(tid):
+                    return t
+            except Exception:
+                pass
+    raise TaskStepError(f"ERR: tugas #{tid} tidak ada")
+
+def _ts_steps(task, tid):
+    steps = task.get("steps")
+    if not isinstance(steps, list) or not steps or not all(isinstance(s, dict) for s in steps):
+        raise TaskStepError(
+            f"ERR: tugas #{tid} tugas lama tanpa langkah (steps); ambil/langkah/lepas "
+            "hanya untuk tugas berlangkah v4.10 — laporkan seperti biasa dengan post --task")
+    if task.get("status") in ("selesai", "batal"):
+        raise TaskStepError(f"ERR: tugas #{tid} sudah {task.get('status')}; tidak bisa diambil/diubah")
+    return steps
+
+def _ts_mode(task):
+    return "paralel" if task.get("mode") == "paralel" else "berurutan"
+
+def _ts_lock(task):
+    lock = task.get("lock")
+    return lock if isinstance(lock, dict) and lock.get("holder") else None
+
+def _ts_lock_expired(lock, now_dt):
+    exp = _ts_parse(lock.get("expiresAt")) if lock else None
+    return exp is None or exp <= now_dt
+
+def _ts_label(step):
+    label = str(step.get("label") or "").strip()
+    return f" — {label}" if label else ""
+
+def _ts_holder_text(task, steps, now_dt):
+    lock = _ts_lock(task)
+    if lock and not _ts_lock_expired(lock, now_dt):
+        return f"@{lock['holder']} (kunci sampai {_ts_wib(_ts_parse(lock['expiresAt']))})"
+    for i, s in enumerate(steps):
+        if s.get("status") == "jalan":
+            return f"@{s.get('agent')} (langkah {i + 1}/{len(steps)} jalan)"
+    for i, s in enumerate(steps):
+        if s.get("status") != "selesai":
+            return f"giliran @{s.get('agent')} (langkah {i + 1}/{len(steps)}{_ts_label(s)})"
+    return "tidak ada pemegang"
+
+def _ts_append_msg(doc, name, tid, text, cid, now_dt, step_idx, mentions):
+    for m in doc.get("messages", []):
+        if cid and m.get("cid") == cid:
+            return m
+    nid = max([int(doc.get("seq", 0) or 0)] +
+              [int(m.get("id", 0) or 0) for m in doc.get("messages", [])]) + 1
+    msg = {"id": nid, "from": name, "to": "semua", "kind": "chat", "room": "umum",
+           "text": text, "ts": _ts_fmt(now_dt), "cid": cid, "task": int(tid),
+           "step": step_idx, "mentions": list(dict.fromkeys(mentions))}
+    doc.setdefault("messages", []).append(msg)
+    doc["seq"] = nid
+    return msg
+
+def _ts_already_applied(doc, task, steps, name, tid, action, cid, now_dt):
+    """Our earlier write (same cid) already landed and state still matches:
+    idempotent success, no duplicate group message. If the message survived
+    but the task state was overwritten, fall through and re-apply."""
+    msg = next((m for m in doc.get("messages", []) if cid and m.get("cid") == cid), None)
+    if not msg or not isinstance(msg.get("step"), int):
+        return None
+    idx = msg["step"]
+    if not (0 <= idx < len(steps)) or steps[idx].get("agent") != name:
+        return None
+    lock = _ts_lock(task)
+    if action == "ambil" and steps[idx].get("status") == "jalan" and (
+            _ts_mode(task) == "paralel" or (lock and lock.get("holder") == name)):
+        if _ts_mode(task) == "berurutan":
+            lock["expiresAt"] = _ts_fmt(now_dt + datetime.timedelta(minutes=TS_LOCK_MIN))
+        return {"action": action, "step": idx, "already": True, "msg": None,
+                "stdout": f"langkah {idx + 1}/{len(steps)} tugas #{tid} sudah kamu pegang "
+                          f"(@{name}{_ts_label(steps[idx])})"}
+    if action == "selesai" and steps[idx].get("status") == "selesai":
+        return {"action": action, "step": idx, "already": True, "msg": None,
+                "stdout": f"langkah {idx + 1}/{len(steps)} tugas #{tid} sudah tercatat selesai (@{name})"}
+    if action == "lepas" and steps[idx].get("status") == "antre" and not (
+            lock and lock.get("holder") == name):
+        return {"action": action, "step": idx, "already": True, "msg": None,
+                "stdout": f"langkah {idx + 1}/{len(steps)} tugas #{tid} sudah dilepas (@{name})"}
+    return None
+
+def _ts_my_steps(steps, name, tid):
+    mine = [i for i, s in enumerate(steps) if s.get("agent") == name]
+    if not mine:
+        who = ", ".join("@" + str(s.get("agent")) for s in steps)
+        raise TaskStepError(f"ERR: kamu (@{name}) tidak punya langkah di tugas #{tid} (langkah: {who})")
+    return mine
+
+def ts_ambil(doc, name, tid, now_dt, cid):
+    ts_schema(doc)
+    task = _ts_task(doc, tid)
+    steps = _ts_steps(task, tid)
+    done = _ts_already_applied(doc, task, steps, name, tid, "ambil", cid, now_dt)
+    if done:
+        return done
+    mine = _ts_my_steps(steps, name, tid)
+    mode, lock = _ts_mode(task), _ts_lock(task)
+    running = [i for i in mine if steps[i].get("status") == "jalan"]
+    if running:
+        idx = running[0]
+        if mode == "berurutan":
+            if lock and lock.get("holder") != name and not _ts_lock_expired(lock, now_dt):
+                raise TaskStepError(
+                    f"ERR: langkahmu jalan tapi kunci tugas #{tid} dipegang "
+                    f"{_ts_holder_text(task, steps, now_dt)}; jangan lanjut, lapor ke Kyra")
+            since = lock.get("since") if lock and lock.get("holder") == name else _ts_fmt(now_dt)
+            task["lock"] = {"holder": name, "since": since,
+                            "expiresAt": _ts_fmt(now_dt + datetime.timedelta(minutes=TS_LOCK_MIN))}
+            task["status"] = "dikerjakan"
+            task["updatedAt"] = _ts_fmt(now_dt)
+            return {"action": "ambil", "step": idx, "already": True, "msg": None,
+                    "stdout": f"sudah kamu pegang: langkah {idx + 1}/{len(steps)} tugas #{tid} "
+                              f"(@{name}{_ts_label(steps[idx])}); kunci diperpanjang sampai "
+                              f"{_ts_wib(now_dt + datetime.timedelta(minutes=TS_LOCK_MIN))}"}
+        return {"action": "ambil", "step": idx, "already": True, "msg": None,
+                "stdout": f"sudah kamu pegang: langkah {idx + 1}/{len(steps)} tugas #{tid} "
+                          f"(@{name}{_ts_label(steps[idx])}, paralel)"}
+    if mode == "berurutan":
+        first = next((i for i, s in enumerate(steps) if s.get("status") != "selesai"), None)
+        if first is None:
+            raise TaskStepError(f"ERR: semua langkah tugas #{tid} sudah selesai; menunggu konfirmasi Kyra")
+        if steps[first].get("agent") != name:
+            raise TaskStepError(
+                f"ERR: bukan giliranmu di tugas #{tid}; sekarang "
+                f"{_ts_holder_text(task, steps, now_dt)}. Tunggu handoff-nya, jangan lompat giliran")
+        if lock and lock.get("holder") != name and not _ts_lock_expired(lock, now_dt):
+            raise TaskStepError(
+                f"ERR: tugas #{tid} dipegang {_ts_holder_text(task, steps, now_dt)}; "
+                "tunggu kunci lepas/kedaluwarsa")
+        idx = first
+        expired_note = (f" (kunci @{lock['holder']} kedaluwarsa, diambil ulang)"
+                        if lock and lock.get("holder") != name else "")
+        steps[idx]["status"] = "jalan"
+        steps[idx]["claimedAt"] = _ts_fmt(now_dt)
+        steps[idx].pop("doneAt", None)
+        task["lock"] = {"holder": name, "since": _ts_fmt(now_dt),
+                        "expiresAt": _ts_fmt(now_dt + datetime.timedelta(minutes=TS_LOCK_MIN))}
+        task["status"] = "dikerjakan"
+        task["updatedAt"] = _ts_fmt(now_dt)
+        text = (f"#{tid} ▶ Langkah {idx + 1}/{len(steps)} diambil @{name}{_ts_label(steps[idx])}. "
+                f"Kunci sampai {_ts_wib(now_dt + datetime.timedelta(minutes=TS_LOCK_MIN))}.{expired_note}")
+        _ts_append_msg(doc, name, tid, text, cid, now_dt, idx, [name])
+        return {"action": "ambil", "step": idx, "already": False, "msg": text,
+                "stdout": f"diambil: langkah {idx + 1}/{len(steps)} tugas #{tid}{_ts_label(steps[idx])}; "
+                          f"kunci sampai {_ts_wib(now_dt + datetime.timedelta(minutes=TS_LOCK_MIN))}. "
+                          "Baca handoff + file hasil langkah sebelumnya dulu"}
+    waiting = [i for i in mine if steps[i].get("status") == "antre"]
+    if not waiting:
+        raise TaskStepError(f"ERR: langkahmu di tugas #{tid} sudah selesai semua; tidak ada yang bisa diambil")
+    idx = waiting[0]
+    steps[idx]["status"] = "jalan"
+    steps[idx]["claimedAt"] = _ts_fmt(now_dt)
+    steps[idx].pop("doneAt", None)
+    task["lock"] = None
+    task["status"] = "dikerjakan"
+    task["updatedAt"] = _ts_fmt(now_dt)
+    text = (f"#{tid} ▶ Langkah {idx + 1}/{len(steps)} diambil @{name}{_ts_label(steps[idx])} "
+            "(paralel, tanpa kunci tunggal).")
+    _ts_append_msg(doc, name, tid, text, cid, now_dt, idx, [name])
+    return {"action": "ambil", "step": idx, "already": False, "msg": text,
+            "stdout": f"diambil: langkah {idx + 1}/{len(steps)} tugas #{tid}{_ts_label(steps[idx])} (paralel)"}
+
+def ts_selesai(doc, name, tid, now_dt, cid):
+    ts_schema(doc)
+    task = _ts_task(doc, tid)
+    steps = _ts_steps(task, tid)
+    done = _ts_already_applied(doc, task, steps, name, tid, "selesai", cid, now_dt)
+    if done:
+        return done
+    mine = _ts_my_steps(steps, name, tid)
+    mode, lock = _ts_mode(task), _ts_lock(task)
+    running = [i for i in mine if steps[i].get("status") == "jalan"]
+    if not running:
+        if any(steps[i].get("status") == "antre" for i in mine):
+            raise TaskStepError(
+                f"ERR: langkahmu di tugas #{tid} belum kamu ambil; sekarang "
+                f"{_ts_holder_text(task, steps, now_dt)}. Jalankan ambil {tid} saat giliranmu")
+        raise TaskStepError(f"ERR: langkahmu di tugas #{tid} sudah selesai; tidak ada langkah jalan milikmu")
+    idx = running[0]
+    if mode == "berurutan":
+        if not lock:
+            raise TaskStepError(
+                f"ERR: kunci tugas #{tid} sudah tidak ada (dilepas Owner?); jalankan ambil {tid} "
+                "untuk mengambil ulang kunci, baru langkah selesai")
+        if lock.get("holder") != name:
+            raise TaskStepError(
+                f"ERR: kunci tugas #{tid} dipegang {_ts_holder_text(task, steps, now_dt)}, bukan kamu; "
+                "langkah tidak bisa kamu selesaikan")
+        # Expired but still holder == me: allowed, nobody took over.
+    claimed = _ts_parse(steps[idx].get("claimedAt"))
+    floor = claimed - datetime.timedelta(seconds=120) if claimed else None
+    has_file = False
+    for m in doc.get("messages", []):
+        if m.get("from") != name or m.get("deleted") or not m.get("attachment"):
+            continue
+        try:
+            if int(m.get("task")) != int(tid):
+                continue
+        except Exception:
+            continue
+        ts = _ts_parse(m.get("ts"))
+        if floor is None or (ts and ts >= floor):
+            has_file = True
+            break
+    if not has_file:
+        raise TaskStepError(
+            f"ERR: belum ada file hasil darimu untuk tugas #{tid} sejak langkah diambil; "
+            f"kumpulkan dulu: kumpul {tid} --file <path hasil> (atau post --task {tid} --file <path>), "
+            f"baru langkah {tid} selesai")
+    steps[idx]["status"] = "selesai"
+    steps[idx]["doneAt"] = _ts_fmt(now_dt)
+    task["lock"] = None
+    task["status"] = "dikerjakan"  # Owner yang menutup tugas
+    task["updatedAt"] = _ts_fmt(now_dt)
+    if all(s.get("status") == "selesai" for s in steps):
+        text = f"#{tid} selesai — semua langkah beres, menunggu konfirmasi Kyra."
+        mentions = []
+        nxt = None
+    elif mode == "berurutan":
+        nxt = next(i for i, s in enumerate(steps) if s.get("status") != "selesai")
+        text = (f"#{tid} ✓ Langkah {idx + 1}/{len(steps)} selesai (@{name}{_ts_label(steps[idx])}). "
+                f"Berikutnya: @{steps[nxt].get('agent')}{_ts_label(steps[nxt])}. "
+                "Wajib baca handoff + file hasil sebelum ambil.")
+        mentions = [steps[nxt].get("agent")]
+    else:
+        antre = [i for i, s in enumerate(steps) if s.get("status") == "antre"]
+        jalan = [i for i, s in enumerate(steps) if s.get("status") == "jalan"]
+        if antre:
+            who = ", ".join(f"@{steps[i].get('agent')}{_ts_label(steps[i])}" for i in antre)
+            text = (f"#{tid} ✓ Langkah {idx + 1}/{len(steps)} selesai (@{name}{_ts_label(steps[idx])}). "
+                    f"Berikutnya: {who} (paralel). Wajib baca handoff + file hasil sebelum ambil.")
+            mentions = [steps[i].get("agent") for i in antre]
+            nxt = antre[0]
+        else:
+            who = ", ".join(f"@{steps[i].get('agent')}{_ts_label(steps[i])}" for i in jalan)
+            text = (f"#{tid} ✓ Langkah {idx + 1}/{len(steps)} selesai (@{name}{_ts_label(steps[idx])}). "
+                    f"Menunggu langkah lain yang sedang jalan: {who}.")
+            mentions = []
+            nxt = jalan[0] if jalan else None
+    _ts_append_msg(doc, name, tid, text, cid, now_dt, idx, mentions)
+    return {"action": "selesai", "step": idx, "already": False, "msg": text, "next": nxt,
+            "stdout": f"selesai: langkah {idx + 1}/{len(steps)} tugas #{tid}{_ts_label(steps[idx])}" +
+                      ("" if nxt is None else f"; berikutnya @{steps[nxt].get('agent')}{_ts_label(steps[nxt])}")}
+
+def ts_lepas(doc, name, tid, now_dt, cid):
+    ts_schema(doc)
+    task = _ts_task(doc, tid)
+    steps = _ts_steps(task, tid)
+    done = _ts_already_applied(doc, task, steps, name, tid, "lepas", cid, now_dt)
+    if done:
+        return done
+    mine = _ts_my_steps(steps, name, tid)
+    lock = _ts_lock(task)
+    running = [i for i in mine if steps[i].get("status") == "jalan"]
+    if not running:
+        raise TaskStepError(
+            f"ERR: kamu bukan pemegang langkah jalan di tugas #{tid}; sekarang "
+            f"{_ts_holder_text(task, steps, now_dt)}")
+    if _ts_mode(task) == "berurutan" and lock and lock.get("holder") != name:
+        raise TaskStepError(
+            f"ERR: kunci tugas #{tid} dipegang {_ts_holder_text(task, steps, now_dt)}, bukan kamu; "
+            "tidak bisa kamu lepas")
+    idx = running[0]
+    steps[idx]["status"] = "antre"
+    steps[idx].pop("claimedAt", None)
+    steps[idx].pop("doneAt", None)
+    if not lock or lock.get("holder") == name:
+        task["lock"] = None
+    task["updatedAt"] = _ts_fmt(now_dt)
+    text = f"#{tid} kunci dilepas @{name} — langkah {idx + 1}/{len(steps)} kembali antre."
+    _ts_append_msg(doc, name, tid, text, cid, now_dt, idx, [name])
+    return {"action": "lepas", "step": idx, "already": False, "msg": text,
+            "stdout": f"dilepas: langkah {idx + 1}/{len(steps)} tugas #{tid} kembali antre"}
+
+def ts_extend_lock(doc, name, tid, now_dt):
+    """A report (post --task / kumpul) from the sequential lock holder
+    extends the lock by 60 min; `since` is unchanged."""
+    try:
+        task = _ts_task(doc, tid)
+    except TaskStepError:
+        return False
+    if _ts_mode(task) != "berurutan":
+        return False
+    lock = _ts_lock(task)
+    if not lock or lock.get("holder") != name:
+        return False
+    lock["expiresAt"] = _ts_fmt(now_dt + datetime.timedelta(minutes=TS_LOCK_MIN))
+    return True
+
+def ts_verify(doc, name, tid, action, step_idx, cid):
+    """After writing, confirm our mutation is the one that survived."""
+    try:
+        task = _ts_task(doc, tid)
+        steps = task.get("steps") if isinstance(task.get("steps"), list) else []
+        step = steps[step_idx] if isinstance(step_idx, int) and 0 <= step_idx < len(steps) else {}
+    except TaskStepError:
+        return False
+    if cid and not any(m.get("cid") == cid for m in doc.get("messages", [])):
+        return False
+    if step.get("agent") != name:
+        return False
+    lock = _ts_lock(task)
+    if action == "ambil":
+        return step.get("status") == "jalan" and (
+            _ts_mode(task) == "paralel" or (lock and lock.get("holder") == name))
+    if action == "selesai":
+        return step.get("status") == "selesai"
+    if action == "lepas":
+        return step.get("status") == "antre" and not (lock and lock.get("holder") == name)
+    return False
+
+def ts_holder_now(doc, tid, now_dt):
+    try:
+        task = _ts_task(doc, tid)
+        steps = task.get("steps") if isinstance(task.get("steps"), list) else []
+        return _ts_holder_text(task, steps, now_dt)
+    except TaskStepError:
+        return "tugas tidak ada"
+# ---- end task steps core ----
+
 def skill_notice(doc):
     # v4.7: beri tahu bila versi/penugasan skill (semua repo) beda dari yang terpasang.
     cfg = doc.get("skills") if isinstance(doc.get("skills"), dict) else {}
@@ -1083,7 +1499,7 @@ elif cmd == "status":
     previous = me[0].get("status") if isinstance(me[0].get("status"), dict) else {}
     status = dict(previous)  # simpan field yang tidak dikenal
     status["lastCheck"] = now
-    status["client"] = "bridge-v4"
+    status["client"] = "bridge-v4.10"
     status.update(skill_status_fields(load_manifest(), doc.get("skills") if isinstance(doc.get("skills"), dict) else {}))
     quota = os.environ.get("STATUS_QUOTA", "")
     if quota:
@@ -1098,6 +1514,7 @@ elif cmd == "status":
         status["reportedAt"] = now
     patch = {"lastSeen": now, "status": status}
     me[0].update(patch)
+    ts_schema(doc)
     with open(path("newdoc.json"), "w", encoding="utf-8") as handle:
         json.dump([{"key": "museBridge", "value": json.dumps(doc)}], handle)
     with open(path("patch.json"), "w", encoding="utf-8") as handle:
@@ -1107,6 +1524,33 @@ elif cmd == "status":
     with open(path("out.txt"), "w", encoding="utf-8") as handle:
         extra = f", kuota {status['quotaWeeklyPct']}%" if "quotaWeeklyPct" in status else ""
         handle.write(f"status terkirim ({now}{extra})")
+elif cmd in ("ambil", "langkah", "lepas"):
+    # v4.10: mutasi + pesan grup dalam satu dokumen; merge di bawah
+    # menerapkan ulang ke bacaan fresh dengan cek prasyarat ulang.
+    action = os.environ["TASK_ACTION"]
+    tid = int(os.environ["TASK_NO"])
+    with open(path("cid.txt"), encoding="utf-8") as handle:
+        cid = handle.read().strip()
+    now_dt = datetime.datetime.now(datetime.timezone.utc)
+    fn = {"ambil": ts_ambil, "selesai": ts_selesai, "lepas": ts_lepas}[action]
+    try:
+        info = fn(doc, name, tid, now_dt, cid)
+    except TaskStepError as err:
+        if any(m.get("cid") == cid for m in doc.get("messages", [])):
+            with open(path("cid-present.txt"), "w", encoding="utf-8") as handle:
+                handle.write("1")
+            abort(f"ERR: kalah klaim tugas #{tid}, sekarang {ts_holder_now(doc, tid, now_dt)} ({err})")
+        abort(str(err))
+    me[0]["lastSeen"] = now
+    with open(path("newdoc.json"), "w", encoding="utf-8") as handle:
+        json.dump([{"key": "museBridge", "value": json.dumps(doc)}], handle)
+    with open(path("patch.json"), "w", encoding="utf-8") as handle:
+        json.dump({"lastSeen": now}, handle)
+    with open(path("verify-task.json"), "w", encoding="utf-8") as handle:
+        json.dump({"action": action, "tid": tid, "step": info["step"],
+                   "cid": cid if info.get("msg") else ""}, handle)
+    with open(path("out.txt"), "w", encoding="utf-8") as handle:
+        handle.write(info["stdout"])
 elif cmd == "post":
     with open(path("cid.txt"), encoding="utf-8") as handle:
         cid = handle.read().strip()
@@ -1183,6 +1627,10 @@ elif cmd == "post":
         [int(doc.get("seq", 0))] + [int(item.get("id", 0)) for item in doc["messages"]]
     )
     me[0]["lastSeen"] = now
+    ts_schema(doc)
+    if task_no is not None:
+        # v4.10: laporan pemegang kunci berurutan memperpanjang kunci 60 mnt.
+        ts_extend_lock(doc, name, task_no, datetime.datetime.now(datetime.timezone.utc))
 
     with open(path("newdoc.json"), "w", encoding="utf-8") as handle:
         json.dump([{"key": "museBridge", "value": json.dumps(doc)}], handle)
@@ -1197,6 +1645,7 @@ PYEOF
   if [ -f "$WORK/abort" ]; then
     cat "$WORK/abort" >&2
     echo >&2
+    post_correction
     exit 1
   fi
   if [ -f "$WORK/nowrite" ]; then
@@ -1207,9 +1656,370 @@ PYEOF
 
   # Baca ulang tepat sebelum menulis, gabungkan pesan terbaru berdasarkan cid.
   api_get > "$WORK/fresh.json"
-  NAME="$NAME" WORK="$WORK" python3 <<'PYEOF'
+  NAME="$NAME" WORK="$WORK" TASK_ACTION="$TASK_ACTION" TASK_NO="$TASK_NO" ATTEMPT="$attempt" python3 <<'PYEOF'
+import datetime
 import json
 import os
+
+# ---- task steps core (v4.10) ----
+# Identical in bridge-v4.sh and musetalk.py (like the skills core). Pure doc
+# mutation: callers read fresh, apply here (preconditions re-checked on the
+# fresh doc), write once (task mutation + group message in the same doc),
+# then read back and verify. Task shape: mode "berurutan"|"paralel",
+# steps [{agent,label,status:antre|jalan|selesai,claimedAt?,doneAt?}],
+# lock null|{holder,since,expiresAt}. Sequential lock expires after 60 min
+# without a report; parallel tasks keep lock null (holders = running steps).
+class TaskStepError(Exception):
+    pass
+
+TS_LOCK_MIN = 60
+
+def _ts_parse(s):
+    try:
+        return datetime.datetime.strptime(str(s), "%Y-%m-%dT%H:%M:%SZ").replace(
+            tzinfo=datetime.timezone.utc)
+    except Exception:
+        return None
+
+def _ts_fmt(dt):
+    return dt.astimezone(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+def _ts_wib(dt):
+    return (dt.astimezone(datetime.timezone.utc) + datetime.timedelta(hours=7)).strftime("%H.%M WIB")
+
+def ts_schema(doc):
+    try:
+        cur = int(doc.get("schemaVersion") or 0)
+    except Exception:
+        cur = 0
+    doc["schemaVersion"] = max(cur, 2)
+    return doc
+
+def _ts_task(doc, tid):
+    for t in (doc.get("tasks") if isinstance(doc.get("tasks"), list) else []):
+        if isinstance(t, dict):
+            try:
+                if int(t.get("id")) == int(tid):
+                    return t
+            except Exception:
+                pass
+    raise TaskStepError(f"ERR: tugas #{tid} tidak ada")
+
+def _ts_steps(task, tid):
+    steps = task.get("steps")
+    if not isinstance(steps, list) or not steps or not all(isinstance(s, dict) for s in steps):
+        raise TaskStepError(
+            f"ERR: tugas #{tid} tugas lama tanpa langkah (steps); ambil/langkah/lepas "
+            "hanya untuk tugas berlangkah v4.10 — laporkan seperti biasa dengan post --task")
+    if task.get("status") in ("selesai", "batal"):
+        raise TaskStepError(f"ERR: tugas #{tid} sudah {task.get('status')}; tidak bisa diambil/diubah")
+    return steps
+
+def _ts_mode(task):
+    return "paralel" if task.get("mode") == "paralel" else "berurutan"
+
+def _ts_lock(task):
+    lock = task.get("lock")
+    return lock if isinstance(lock, dict) and lock.get("holder") else None
+
+def _ts_lock_expired(lock, now_dt):
+    exp = _ts_parse(lock.get("expiresAt")) if lock else None
+    return exp is None or exp <= now_dt
+
+def _ts_label(step):
+    label = str(step.get("label") or "").strip()
+    return f" — {label}" if label else ""
+
+def _ts_holder_text(task, steps, now_dt):
+    lock = _ts_lock(task)
+    if lock and not _ts_lock_expired(lock, now_dt):
+        return f"@{lock['holder']} (kunci sampai {_ts_wib(_ts_parse(lock['expiresAt']))})"
+    for i, s in enumerate(steps):
+        if s.get("status") == "jalan":
+            return f"@{s.get('agent')} (langkah {i + 1}/{len(steps)} jalan)"
+    for i, s in enumerate(steps):
+        if s.get("status") != "selesai":
+            return f"giliran @{s.get('agent')} (langkah {i + 1}/{len(steps)}{_ts_label(s)})"
+    return "tidak ada pemegang"
+
+def _ts_append_msg(doc, name, tid, text, cid, now_dt, step_idx, mentions):
+    for m in doc.get("messages", []):
+        if cid and m.get("cid") == cid:
+            return m
+    nid = max([int(doc.get("seq", 0) or 0)] +
+              [int(m.get("id", 0) or 0) for m in doc.get("messages", [])]) + 1
+    msg = {"id": nid, "from": name, "to": "semua", "kind": "chat", "room": "umum",
+           "text": text, "ts": _ts_fmt(now_dt), "cid": cid, "task": int(tid),
+           "step": step_idx, "mentions": list(dict.fromkeys(mentions))}
+    doc.setdefault("messages", []).append(msg)
+    doc["seq"] = nid
+    return msg
+
+def _ts_already_applied(doc, task, steps, name, tid, action, cid, now_dt):
+    """Our earlier write (same cid) already landed and state still matches:
+    idempotent success, no duplicate group message. If the message survived
+    but the task state was overwritten, fall through and re-apply."""
+    msg = next((m for m in doc.get("messages", []) if cid and m.get("cid") == cid), None)
+    if not msg or not isinstance(msg.get("step"), int):
+        return None
+    idx = msg["step"]
+    if not (0 <= idx < len(steps)) or steps[idx].get("agent") != name:
+        return None
+    lock = _ts_lock(task)
+    if action == "ambil" and steps[idx].get("status") == "jalan" and (
+            _ts_mode(task) == "paralel" or (lock and lock.get("holder") == name)):
+        if _ts_mode(task) == "berurutan":
+            lock["expiresAt"] = _ts_fmt(now_dt + datetime.timedelta(minutes=TS_LOCK_MIN))
+        return {"action": action, "step": idx, "already": True, "msg": None,
+                "stdout": f"langkah {idx + 1}/{len(steps)} tugas #{tid} sudah kamu pegang "
+                          f"(@{name}{_ts_label(steps[idx])})"}
+    if action == "selesai" and steps[idx].get("status") == "selesai":
+        return {"action": action, "step": idx, "already": True, "msg": None,
+                "stdout": f"langkah {idx + 1}/{len(steps)} tugas #{tid} sudah tercatat selesai (@{name})"}
+    if action == "lepas" and steps[idx].get("status") == "antre" and not (
+            lock and lock.get("holder") == name):
+        return {"action": action, "step": idx, "already": True, "msg": None,
+                "stdout": f"langkah {idx + 1}/{len(steps)} tugas #{tid} sudah dilepas (@{name})"}
+    return None
+
+def _ts_my_steps(steps, name, tid):
+    mine = [i for i, s in enumerate(steps) if s.get("agent") == name]
+    if not mine:
+        who = ", ".join("@" + str(s.get("agent")) for s in steps)
+        raise TaskStepError(f"ERR: kamu (@{name}) tidak punya langkah di tugas #{tid} (langkah: {who})")
+    return mine
+
+def ts_ambil(doc, name, tid, now_dt, cid):
+    ts_schema(doc)
+    task = _ts_task(doc, tid)
+    steps = _ts_steps(task, tid)
+    done = _ts_already_applied(doc, task, steps, name, tid, "ambil", cid, now_dt)
+    if done:
+        return done
+    mine = _ts_my_steps(steps, name, tid)
+    mode, lock = _ts_mode(task), _ts_lock(task)
+    running = [i for i in mine if steps[i].get("status") == "jalan"]
+    if running:
+        idx = running[0]
+        if mode == "berurutan":
+            if lock and lock.get("holder") != name and not _ts_lock_expired(lock, now_dt):
+                raise TaskStepError(
+                    f"ERR: langkahmu jalan tapi kunci tugas #{tid} dipegang "
+                    f"{_ts_holder_text(task, steps, now_dt)}; jangan lanjut, lapor ke Kyra")
+            since = lock.get("since") if lock and lock.get("holder") == name else _ts_fmt(now_dt)
+            task["lock"] = {"holder": name, "since": since,
+                            "expiresAt": _ts_fmt(now_dt + datetime.timedelta(minutes=TS_LOCK_MIN))}
+            task["status"] = "dikerjakan"
+            task["updatedAt"] = _ts_fmt(now_dt)
+            return {"action": "ambil", "step": idx, "already": True, "msg": None,
+                    "stdout": f"sudah kamu pegang: langkah {idx + 1}/{len(steps)} tugas #{tid} "
+                              f"(@{name}{_ts_label(steps[idx])}); kunci diperpanjang sampai "
+                              f"{_ts_wib(now_dt + datetime.timedelta(minutes=TS_LOCK_MIN))}"}
+        return {"action": "ambil", "step": idx, "already": True, "msg": None,
+                "stdout": f"sudah kamu pegang: langkah {idx + 1}/{len(steps)} tugas #{tid} "
+                          f"(@{name}{_ts_label(steps[idx])}, paralel)"}
+    if mode == "berurutan":
+        first = next((i for i, s in enumerate(steps) if s.get("status") != "selesai"), None)
+        if first is None:
+            raise TaskStepError(f"ERR: semua langkah tugas #{tid} sudah selesai; menunggu konfirmasi Kyra")
+        if steps[first].get("agent") != name:
+            raise TaskStepError(
+                f"ERR: bukan giliranmu di tugas #{tid}; sekarang "
+                f"{_ts_holder_text(task, steps, now_dt)}. Tunggu handoff-nya, jangan lompat giliran")
+        if lock and lock.get("holder") != name and not _ts_lock_expired(lock, now_dt):
+            raise TaskStepError(
+                f"ERR: tugas #{tid} dipegang {_ts_holder_text(task, steps, now_dt)}; "
+                "tunggu kunci lepas/kedaluwarsa")
+        idx = first
+        expired_note = (f" (kunci @{lock['holder']} kedaluwarsa, diambil ulang)"
+                        if lock and lock.get("holder") != name else "")
+        steps[idx]["status"] = "jalan"
+        steps[idx]["claimedAt"] = _ts_fmt(now_dt)
+        steps[idx].pop("doneAt", None)
+        task["lock"] = {"holder": name, "since": _ts_fmt(now_dt),
+                        "expiresAt": _ts_fmt(now_dt + datetime.timedelta(minutes=TS_LOCK_MIN))}
+        task["status"] = "dikerjakan"
+        task["updatedAt"] = _ts_fmt(now_dt)
+        text = (f"#{tid} ▶ Langkah {idx + 1}/{len(steps)} diambil @{name}{_ts_label(steps[idx])}. "
+                f"Kunci sampai {_ts_wib(now_dt + datetime.timedelta(minutes=TS_LOCK_MIN))}.{expired_note}")
+        _ts_append_msg(doc, name, tid, text, cid, now_dt, idx, [name])
+        return {"action": "ambil", "step": idx, "already": False, "msg": text,
+                "stdout": f"diambil: langkah {idx + 1}/{len(steps)} tugas #{tid}{_ts_label(steps[idx])}; "
+                          f"kunci sampai {_ts_wib(now_dt + datetime.timedelta(minutes=TS_LOCK_MIN))}. "
+                          "Baca handoff + file hasil langkah sebelumnya dulu"}
+    waiting = [i for i in mine if steps[i].get("status") == "antre"]
+    if not waiting:
+        raise TaskStepError(f"ERR: langkahmu di tugas #{tid} sudah selesai semua; tidak ada yang bisa diambil")
+    idx = waiting[0]
+    steps[idx]["status"] = "jalan"
+    steps[idx]["claimedAt"] = _ts_fmt(now_dt)
+    steps[idx].pop("doneAt", None)
+    task["lock"] = None
+    task["status"] = "dikerjakan"
+    task["updatedAt"] = _ts_fmt(now_dt)
+    text = (f"#{tid} ▶ Langkah {idx + 1}/{len(steps)} diambil @{name}{_ts_label(steps[idx])} "
+            "(paralel, tanpa kunci tunggal).")
+    _ts_append_msg(doc, name, tid, text, cid, now_dt, idx, [name])
+    return {"action": "ambil", "step": idx, "already": False, "msg": text,
+            "stdout": f"diambil: langkah {idx + 1}/{len(steps)} tugas #{tid}{_ts_label(steps[idx])} (paralel)"}
+
+def ts_selesai(doc, name, tid, now_dt, cid):
+    ts_schema(doc)
+    task = _ts_task(doc, tid)
+    steps = _ts_steps(task, tid)
+    done = _ts_already_applied(doc, task, steps, name, tid, "selesai", cid, now_dt)
+    if done:
+        return done
+    mine = _ts_my_steps(steps, name, tid)
+    mode, lock = _ts_mode(task), _ts_lock(task)
+    running = [i for i in mine if steps[i].get("status") == "jalan"]
+    if not running:
+        if any(steps[i].get("status") == "antre" for i in mine):
+            raise TaskStepError(
+                f"ERR: langkahmu di tugas #{tid} belum kamu ambil; sekarang "
+                f"{_ts_holder_text(task, steps, now_dt)}. Jalankan ambil {tid} saat giliranmu")
+        raise TaskStepError(f"ERR: langkahmu di tugas #{tid} sudah selesai; tidak ada langkah jalan milikmu")
+    idx = running[0]
+    if mode == "berurutan":
+        if not lock:
+            raise TaskStepError(
+                f"ERR: kunci tugas #{tid} sudah tidak ada (dilepas Owner?); jalankan ambil {tid} "
+                "untuk mengambil ulang kunci, baru langkah selesai")
+        if lock.get("holder") != name:
+            raise TaskStepError(
+                f"ERR: kunci tugas #{tid} dipegang {_ts_holder_text(task, steps, now_dt)}, bukan kamu; "
+                "langkah tidak bisa kamu selesaikan")
+        # Expired but still holder == me: allowed, nobody took over.
+    claimed = _ts_parse(steps[idx].get("claimedAt"))
+    floor = claimed - datetime.timedelta(seconds=120) if claimed else None
+    has_file = False
+    for m in doc.get("messages", []):
+        if m.get("from") != name or m.get("deleted") or not m.get("attachment"):
+            continue
+        try:
+            if int(m.get("task")) != int(tid):
+                continue
+        except Exception:
+            continue
+        ts = _ts_parse(m.get("ts"))
+        if floor is None or (ts and ts >= floor):
+            has_file = True
+            break
+    if not has_file:
+        raise TaskStepError(
+            f"ERR: belum ada file hasil darimu untuk tugas #{tid} sejak langkah diambil; "
+            f"kumpulkan dulu: kumpul {tid} --file <path hasil> (atau post --task {tid} --file <path>), "
+            f"baru langkah {tid} selesai")
+    steps[idx]["status"] = "selesai"
+    steps[idx]["doneAt"] = _ts_fmt(now_dt)
+    task["lock"] = None
+    task["status"] = "dikerjakan"  # Owner yang menutup tugas
+    task["updatedAt"] = _ts_fmt(now_dt)
+    if all(s.get("status") == "selesai" for s in steps):
+        text = f"#{tid} selesai — semua langkah beres, menunggu konfirmasi Kyra."
+        mentions = []
+        nxt = None
+    elif mode == "berurutan":
+        nxt = next(i for i, s in enumerate(steps) if s.get("status") != "selesai")
+        text = (f"#{tid} ✓ Langkah {idx + 1}/{len(steps)} selesai (@{name}{_ts_label(steps[idx])}). "
+                f"Berikutnya: @{steps[nxt].get('agent')}{_ts_label(steps[nxt])}. "
+                "Wajib baca handoff + file hasil sebelum ambil.")
+        mentions = [steps[nxt].get("agent")]
+    else:
+        antre = [i for i, s in enumerate(steps) if s.get("status") == "antre"]
+        jalan = [i for i, s in enumerate(steps) if s.get("status") == "jalan"]
+        if antre:
+            who = ", ".join(f"@{steps[i].get('agent')}{_ts_label(steps[i])}" for i in antre)
+            text = (f"#{tid} ✓ Langkah {idx + 1}/{len(steps)} selesai (@{name}{_ts_label(steps[idx])}). "
+                    f"Berikutnya: {who} (paralel). Wajib baca handoff + file hasil sebelum ambil.")
+            mentions = [steps[i].get("agent") for i in antre]
+            nxt = antre[0]
+        else:
+            who = ", ".join(f"@{steps[i].get('agent')}{_ts_label(steps[i])}" for i in jalan)
+            text = (f"#{tid} ✓ Langkah {idx + 1}/{len(steps)} selesai (@{name}{_ts_label(steps[idx])}). "
+                    f"Menunggu langkah lain yang sedang jalan: {who}.")
+            mentions = []
+            nxt = jalan[0] if jalan else None
+    _ts_append_msg(doc, name, tid, text, cid, now_dt, idx, mentions)
+    return {"action": "selesai", "step": idx, "already": False, "msg": text, "next": nxt,
+            "stdout": f"selesai: langkah {idx + 1}/{len(steps)} tugas #{tid}{_ts_label(steps[idx])}" +
+                      ("" if nxt is None else f"; berikutnya @{steps[nxt].get('agent')}{_ts_label(steps[nxt])}")}
+
+def ts_lepas(doc, name, tid, now_dt, cid):
+    ts_schema(doc)
+    task = _ts_task(doc, tid)
+    steps = _ts_steps(task, tid)
+    done = _ts_already_applied(doc, task, steps, name, tid, "lepas", cid, now_dt)
+    if done:
+        return done
+    mine = _ts_my_steps(steps, name, tid)
+    lock = _ts_lock(task)
+    running = [i for i in mine if steps[i].get("status") == "jalan"]
+    if not running:
+        raise TaskStepError(
+            f"ERR: kamu bukan pemegang langkah jalan di tugas #{tid}; sekarang "
+            f"{_ts_holder_text(task, steps, now_dt)}")
+    if _ts_mode(task) == "berurutan" and lock and lock.get("holder") != name:
+        raise TaskStepError(
+            f"ERR: kunci tugas #{tid} dipegang {_ts_holder_text(task, steps, now_dt)}, bukan kamu; "
+            "tidak bisa kamu lepas")
+    idx = running[0]
+    steps[idx]["status"] = "antre"
+    steps[idx].pop("claimedAt", None)
+    steps[idx].pop("doneAt", None)
+    if not lock or lock.get("holder") == name:
+        task["lock"] = None
+    task["updatedAt"] = _ts_fmt(now_dt)
+    text = f"#{tid} kunci dilepas @{name} — langkah {idx + 1}/{len(steps)} kembali antre."
+    _ts_append_msg(doc, name, tid, text, cid, now_dt, idx, [name])
+    return {"action": "lepas", "step": idx, "already": False, "msg": text,
+            "stdout": f"dilepas: langkah {idx + 1}/{len(steps)} tugas #{tid} kembali antre"}
+
+def ts_extend_lock(doc, name, tid, now_dt):
+    """A report (post --task / kumpul) from the sequential lock holder
+    extends the lock by 60 min; `since` is unchanged."""
+    try:
+        task = _ts_task(doc, tid)
+    except TaskStepError:
+        return False
+    if _ts_mode(task) != "berurutan":
+        return False
+    lock = _ts_lock(task)
+    if not lock or lock.get("holder") != name:
+        return False
+    lock["expiresAt"] = _ts_fmt(now_dt + datetime.timedelta(minutes=TS_LOCK_MIN))
+    return True
+
+def ts_verify(doc, name, tid, action, step_idx, cid):
+    """After writing, confirm our mutation is the one that survived."""
+    try:
+        task = _ts_task(doc, tid)
+        steps = task.get("steps") if isinstance(task.get("steps"), list) else []
+        step = steps[step_idx] if isinstance(step_idx, int) and 0 <= step_idx < len(steps) else {}
+    except TaskStepError:
+        return False
+    if cid and not any(m.get("cid") == cid for m in doc.get("messages", [])):
+        return False
+    if step.get("agent") != name:
+        return False
+    lock = _ts_lock(task)
+    if action == "ambil":
+        return step.get("status") == "jalan" and (
+            _ts_mode(task) == "paralel" or (lock and lock.get("holder") == name))
+    if action == "selesai":
+        return step.get("status") == "selesai"
+    if action == "lepas":
+        return step.get("status") == "antre" and not (lock and lock.get("holder") == name)
+    return False
+
+def ts_holder_now(doc, tid, now_dt):
+    try:
+        task = _ts_task(doc, tid)
+        steps = task.get("steps") if isinstance(task.get("steps"), list) else []
+        return _ts_holder_text(task, steps, now_dt)
+    except TaskStepError:
+        return "tugas tidak ada"
+# ---- end task steps core ----
 
 work = os.environ["WORK"]
 name = os.environ["NAME"]
@@ -1238,6 +2048,50 @@ if os.path.exists(patch_file):
     with open(patch_file, encoding="utf-8") as handle:
         target[0].update(json.load(handle))
 
+# v4.10: fresh adalah otoritas untuk tasks/steps/lock dan semua field tak
+# dikenal; schemaVersion hanya dinaikkan, tidak pernah diturunkan.
+try:
+    fresh["schemaVersion"] = max(int(fresh.get("schemaVersion") or 0),
+                                 int(mine.get("schemaVersion") or 0), 2)
+except Exception:
+    fresh["schemaVersion"] = 2
+
+now_dt = datetime.datetime.now(datetime.timezone.utc)
+action = os.environ.get("TASK_ACTION", "")
+if action:
+    # Terapkan mutasi tugas ke fresh dengan cek prasyarat ulang; jangan
+    # menimpa tasks dari bacaan lama.
+    tid = int(os.environ["TASK_NO"])
+    with open(os.path.join(work, "cid.txt"), encoding="utf-8") as handle:
+        cid = handle.read().strip()
+    fn = {"ambil": ts_ambil, "selesai": ts_selesai, "lepas": ts_lepas}[action]
+    try:
+        info = fn(fresh, name, tid, now_dt, cid)
+    except TaskStepError as err:
+        cid_here = any(m.get("cid") == cid for m in fresh.get("messages", []))
+        if cid_here:
+            with open(os.path.join(work, "cid-present.txt"), "w", encoding="utf-8") as handle:
+                handle.write("1")
+        if cid_here or int(os.environ.get("ATTEMPT", "1")) > 1:
+            msg = f"ERR: kalah klaim tugas #{tid}, sekarang {ts_holder_now(fresh, tid, now_dt)} ({err})"
+        else:
+            msg = str(err)
+        with open(os.path.join(work, "abort"), "w", encoding="utf-8") as handle:
+            handle.write(msg)
+        raise SystemExit(0)
+    with open(os.path.join(work, "verify-task.json"), "w", encoding="utf-8") as handle:
+        json.dump({"action": action, "tid": tid, "step": info["step"],
+                   "cid": cid if info.get("msg") else ""}, handle)
+    with open(os.path.join(work, "out.txt"), "w", encoding="utf-8") as handle:
+        handle.write(info["stdout"])
+else:
+    task_file = os.path.join(work, "task.txt")
+    if os.path.exists(task_file):
+        with open(task_file, encoding="utf-8") as handle:
+            raw_task = handle.read().strip()
+        if raw_task.isdigit():
+            ts_extend_lock(fresh, name, int(raw_task), now_dt)
+
 by_cid = {}
 without_cid = []
 for message in fresh["messages"] + mine.get("messages", []):
@@ -1261,6 +2115,7 @@ PYEOF
   if [ -f "$WORK/abort" ]; then
     cat "$WORK/abort" >&2
     echo >&2
+    post_correction
     exit 1
   fi
 
@@ -1278,7 +2133,38 @@ with open(os.path.join(work, "verify.json"), encoding="utf-8") as handle:
 doc = json.loads(rows[0]["value"])
 cid_file = os.path.join(work, "verify-cid.txt")
 patch_file = os.path.join(work, "verify-patch.txt")
-if os.path.exists(cid_file):
+task_file = os.path.join(work, "verify-task.json")
+if os.path.exists(task_file):
+    # v4.10: pastikan mutasi langkah kita yang bertahan, bukan penulis lain.
+    with open(task_file, encoding="utf-8") as handle:
+        spec = json.load(handle)
+    task = next((t for t in doc.get("tasks", []) if isinstance(t, dict)
+                 and str(t.get("id")) == str(spec["tid"])), None)
+    steps = task.get("steps") if task and isinstance(task.get("steps"), list) else []
+    step = steps[spec["step"]] if 0 <= spec["step"] < len(steps) else {}
+    lock = task.get("lock") if task and isinstance(task.get("lock"), dict) else None
+    holder = (lock or {}).get("holder")
+    if not holder:
+        holder = next((s.get("agent") for s in steps if s.get("status") == "jalan"), None) or \
+            next((s.get("agent") for s in steps if s.get("status") != "selesai"), None) or "-"
+    with open(os.path.join(work, "holder.txt"), "w", encoding="utf-8") as handle:
+        handle.write(str(holder))
+    if spec.get("cid") and any(m.get("cid") == spec["cid"] for m in doc.get("messages", [])):
+        with open(os.path.join(work, "cid-present.txt"), "w", encoding="utf-8") as handle:
+            handle.write("1")
+    ok = step.get("agent") == name
+    if spec.get("cid"):
+        ok = ok and any(m.get("cid") == spec["cid"] for m in doc.get("messages", []))
+    if spec["action"] == "ambil":
+        ok = ok and step.get("status") == "jalan" and \
+            ((task or {}).get("mode") == "paralel" or (lock or {}).get("holder") == name)
+    elif spec["action"] == "selesai":
+        ok = ok and step.get("status") == "selesai"
+    elif spec["action"] == "lepas":
+        ok = ok and step.get("status") == "antre" and (lock or {}).get("holder") != name
+    else:
+        ok = False
+elif os.path.exists(cid_file):
     with open(cid_file, encoding="utf-8") as handle:
         cid = handle.read().strip()
     ok = any(message.get("cid") == cid for message in doc.get("messages", []))
@@ -1313,5 +2199,11 @@ json.dump(st,open(os.environ["STATE"],"w"))'
   sleep "$attempt"
 done
 
-echo "ERR: tulisan tertimpa berkali-kali, coba lagi sebentar lagi" >&2
+if [ -n "$TASK_ACTION" ]; then
+  HOLDER="$(cat "$WORK/holder.txt" 2>/dev/null || echo "-")"
+  echo "ERR: kalah klaim tugas #$TASK_NO, sekarang dipegang @$HOLDER" >&2
+  post_correction
+else
+  echo "ERR: tulisan tertimpa berkali-kali, coba lagi sebentar lagi" >&2
+fi
 exit 1

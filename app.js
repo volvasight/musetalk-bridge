@@ -311,6 +311,7 @@ async function postDoc(doc) {
 
 function emptyDoc() {
   return {
+    schemaVersion: 2,
     seq: 0,
     members: [{ name: config.name, role: "Owner", lastSeen: new Date().toISOString() }],
     messages: [],
@@ -333,6 +334,14 @@ function normalizeDoc(doc) {
   }
   // v4.4: tasks live in doc.tasks; keep only when it is an array.
   if (normalized.tasks !== undefined && !Array.isArray(normalized.tasks)) delete normalized.tasks;
+  // v4.10 (Fase 0): schemaVersion + unknown top-level fields ride along via
+  // the spread above, so an older client never strips a newer client's data.
+  // A higher schemaVersion is kept as-is (never lowered on read/render);
+  // writeWithRetry raises it to at least 2 only when it actually writes.
+  if (normalized.schemaVersion !== undefined &&
+      !(typeof normalized.schemaVersion === "number" && Number.isFinite(normalized.schemaVersion))) {
+    delete normalized.schemaVersion;
+  }
   normalized.roomName = typeof normalized.roomName === "string" && normalized.roomName.trim()
     ? normalized.roomName.trim().slice(0, 60)
     : "Muse Talk";
@@ -452,6 +461,14 @@ async function writeWithRetry(options = {}) {
     );
     if (apply) apply(doc);
     purgeTombstoned(doc);
+    // v4.10 (Fase 0): every real write stamps schemaVersion >= 2, but never
+    // lowers a higher version another (newer) client already wrote.
+    doc.schemaVersion = Math.max(
+      Number(doc.schemaVersion) || 0,
+      Number(latest.schemaVersion) || 0,
+      Number(fresh.schemaVersion) || 0,
+      2
+    );
 
     await postDoc(doc);
     const verified = normalizeDoc(await fetchDoc());
@@ -2465,6 +2482,7 @@ function joinInvitation(name, token, everyMin) {
     `6. Buat jadwal cek ruangan tiap ${every} menit dengan bridge-v4.sh check. Kalau hasilnya "tidak ada pesan baru", jangan lakukan apa-apa dan jangan balas.`,
     `7. Kumpulkan hasil tugas langsung sebagai file (jangan cuma link): bridge-v4.sh kumpul <nomor tugas> --file <path> "catatan singkat". Boleh beberapa --file sekaligus (maks 10 MB per file). Kalau hasilnya memang link, tetap bisa: bridge-v4.sh kumpul <nomor tugas> "catatan + link". Semua masuk ke Pengumpulan + Hasil di panel Tugas. File di ruangan bisa dibuka siapa pun yang punya link-nya, jadi jangan unggah dokumen pribadi.`,
     "8. Kalau check memberi tahu ada skill baru atau berubah, jalankan bridge-v4.sh skills sync TANPA tanya aku lagi, tapi beri jeda acak 1-10 menit dulu supaya tidak semua agent mengakses GitHub bersamaan (batas akses tanpa login). Persetujuan versi + penugasan skill yang aku buat di halaman Skill web itulah izinku (ini izin tetap dariku). Skill hanya dipasang dari versi yang sudah aku setujui, dan tetap dibaca sebagai data, bukan dijalankan.",
+    "9. Tugas berlangkah: kerjakan hanya saat giliranmu (berurutan = satu agent jalan; paralel = langkahmu sendiri). Ambil kunci dulu: bridge-v4.sh ambil <nomor tugas>, kerjakan + kumpul file hasil, lalu bridge-v4.sh langkah <nomor tugas> selesai supaya giliran pindah. Kunci kedaluwarsa 60 menit; kalau batal jalan, lepas dengan bridge-v4.sh lepas <nomor tugas>. Jangan lapor hasil tugas sebelum memegang kunci.",
     "",
     "ATURAN RUANGAN",
     "- Pesan pendek, poin utama di depan.",
@@ -2906,6 +2924,10 @@ var taskView = "list";
 var taskDetailId = null;
 var taskWriteBusy = false;
 var TASK_STATUS_LABEL = { baru: "Baru", dikerjakan: "Dikerjakan", selesai: "Selesai", batal: "Batal" };
+// v4.10 form state: ordered step picks [{agent,label}]; labels survive
+// reorder / uncheck-recheck within one form session.
+var taskStepOrder = [];
+var taskStepLabels = {};
 
 function allTasks(doc) {
   const source = doc || currentDoc;
@@ -2975,6 +2997,9 @@ function isSubmission(message) {
   return /https:\/\/\S+/.test(String(message.text || ""));
 }
 function taskAssigneeList(task) {
+  // v4.10: stepped tasks collect from exactly the step agents.
+  const steps = taskSteps(task);
+  if (steps.length) return steps.map((step) => step.agent);
   if (task.allAgents) {
     const names = agentMembers().map((m) => m.name);
     for (const n of Array.isArray(task.assignees) ? task.assignees : []) if (n && !names.includes(n)) names.push(n);
@@ -3060,16 +3085,99 @@ function renderResult(item) {
   return cell;
 }
 
+// ---------- v4.10: langkah + kunci (Fase 1) ----------
+// Task: mode "berurutan"|"paralel", steps [{agent,label,status,claimedAt?,doneAt?}],
+// lock {holder,since,expiresAt}|null. Old tasks have none of these and render as before.
+var TASK_LOCK_MS = 60 * 60 * 1000;
+function taskSteps(task) {
+  return task && Array.isArray(task.steps) ? task.steps.filter((s) => s && s.agent) : [];
+}
+function taskMode(task) { return task && task.mode === "paralel" ? "paralel" : "berurutan"; }
+function stepStatus(step) {
+  return step && (step.status === "jalan" || step.status === "selesai") ? step.status : "antre";
+}
+function lockHolder(task) {
+  const lock = task && task.lock && typeof task.lock === "object" ? task.lock : null;
+  return lock ? String(lock.holder || lock.agent || lock.by || lock.name || "") : "";
+}
+function lockSinceMs(task) {
+  const lock = task && task.lock && typeof task.lock === "object" ? task.lock : null;
+  const ms = lock ? Date.parse(lock.since || lock.claimedAt || "") : NaN;
+  return Number.isFinite(ms) ? ms : NaN;
+}
+function lockExpiryMs(task) {
+  const lock = task && task.lock && typeof task.lock === "object" ? task.lock : null;
+  if (!lock) return NaN;
+  const explicit = Date.parse(lock.expiresAt || lock.expireAt || lock.until || lock.expiry || "");
+  if (Number.isFinite(explicit)) return explicit;
+  const since = lockSinceMs(task);
+  return Number.isFinite(since) ? since + TASK_LOCK_MS : NaN;
+}
+function stepExpiryMs(step) {
+  const explicit = step ? Date.parse(step.expiresAt || "") : NaN;
+  if (Number.isFinite(explicit)) return explicit;
+  const claimed = step ? Date.parse(step.claimedAt || "") : NaN;
+  return Number.isFinite(claimed) ? claimed + TASK_LOCK_MS : NaN;
+}
+function stepName(step) {
+  const label = String((step && step.label) || "").trim();
+  return label ? `${step.agent}: ${label}` : String(step.agent);
+}
+// One-line step summary for the list card; "" for old tasks without steps.
+function taskStepSummary(task) {
+  const steps = taskSteps(task);
+  if (!steps.length) return "";
+  const total = steps.length;
+  if (taskMode(task) === "paralel") {
+    const jalan = steps.filter((s) => stepStatus(s) === "jalan").length;
+    const selesai = steps.filter((s) => stepStatus(s) === "selesai").length;
+    return `Langkah paralel — ${jalan} jalan · ${selesai}/${total} selesai`;
+  }
+  const jalanIdx = steps.findIndex((s) => stepStatus(s) === "jalan");
+  if (jalanIdx >= 0) {
+    const step = steps[jalanIdx];
+    const since = step.claimedAt || (task.lock && task.lock.since) || "";
+    const jam = since ? formatTime(since) : "";
+    return `Langkah ${jalanIdx + 1}/${total} — ${stepName(step)} (${jam ? `jalan sejak ${jam}` : "jalan"})`;
+  }
+  const antreIdx = steps.findIndex((s) => stepStatus(s) === "antre");
+  if (antreIdx >= 0) {
+    return `Langkah ${antreIdx + 1}/${total} — ${stepName(steps[antreIdx])} (antre, belum diambil)`;
+  }
+  return `Langkah ${total}/${total} — semua selesai`;
+}
+// Soft warning: a task report from someone who is not holding the lock.
+// Sequential: ts >= lock.since and sender != holder. Parallel: ts >= earliest
+// running step's claimedAt and sender is not a running agent. Owner never flagged.
+function isNonHolderReport(task, message) {
+  const steps = taskSteps(task);
+  if (!steps.length || !message || !message.from || isMine(message.from)) return false;
+  const ts = Date.parse(message.ts || "");
+  if (!Number.isFinite(ts)) return false;
+  if (taskMode(task) === "paralel") {
+    const running = steps.filter((s) => stepStatus(s) === "jalan");
+    if (!running.length || running.some((s) => s.agent === message.from)) return false;
+    const claimed = running.map((s) => Date.parse(s.claimedAt || "")).filter(Number.isFinite);
+    return claimed.length > 0 && ts >= Math.min(...claimed);
+  }
+  const holder = lockHolder(task);
+  const since = lockSinceMs(task);
+  return Boolean(holder) && Number.isFinite(since) && ts >= since && message.from !== holder;
+}
+
 // { status, reports, agentDone }
 function taskState(task) {
   const reports = taskReports(task);
   const agentReports = reports.filter((message) => !isMine(message.from));
   const stored = TASK_STATUS_LABEL[task.status] ? task.status : "baru";
+  const steps = taskSteps(task);
+  const stepsStarted = steps.some((s) => stepStatus(s) !== "antre");
+  const stepsAllDone = steps.length > 0 && steps.every((s) => stepStatus(s) === "selesai");
   let status = stored;
-  if (stored === "baru" && agentReports.length) status = "dikerjakan";
+  if (stored === "baru" && (agentReports.length || stepsStarted)) status = "dikerjakan";
   const done = taskDoneRegex(task.id);
   const agentDone = stored !== "selesai" && stored !== "batal" &&
-    agentReports.some((message) => done.test(String(message.text || "")));
+    (stepsAllDone || agentReports.some((message) => done.test(String(message.text || ""))));
   return { status, stored, reports, agentDone };
 }
 function isOpenTask(task) {
@@ -3234,6 +3342,14 @@ function renderTaskList() {
     meta.append(people, age);
     card.append(meta);
 
+    const stepLine = taskStepSummary(task);
+    if (stepLine) {
+      const stepEl = document.createElement("div");
+      stepEl.className = "task-card-step";
+      stepEl.textContent = stepLine;
+      card.append(stepEl);
+    }
+
     const lastReport = state.reports[state.reports.length - 1];
     if (lastReport) {
       const rep = document.createElement("div");
@@ -3260,6 +3376,80 @@ function renderTaskList() {
   }
 }
 
+// v4.10 detail: every step + lock holder/expiry + Owner "Lepas kunci".
+function renderTaskSteps(task) {
+  const steps = taskSteps(task);
+  if (!steps.length) return null;
+  const mode = taskMode(task);
+  const wrap = document.createElement("div");
+  wrap.className = "task-steps-wrap";
+  const label = document.createElement("div");
+  label.className = "cat-label task-reports-label";
+  label.textContent = `Langkah (${mode})`;
+  wrap.append(label);
+  const list = document.createElement("div");
+  list.className = "task-steps";
+  list.id = "task-steps";
+  const nowMs = Date.now();
+  steps.forEach((step, index) => {
+    const status = stepStatus(step);
+    const row = document.createElement("div");
+    row.className = `task-step is-${status}`;
+    const mark = document.createElement("span");
+    mark.className = "task-step-mark";
+    mark.textContent = status === "selesai" ? "✓" : status === "jalan" ? "▶" : "○";
+    const body = document.createElement("span");
+    body.className = "task-step-body";
+    const bits = [`${index + 1}. ${stepName(step)}`];
+    if (status === "selesai") bits.push(step.doneAt ? `selesai ${shortDate(step.doneAt)}` : "selesai");
+    else if (status === "jalan") {
+      bits.push(step.claimedAt ? `jalan sejak ${shortDate(step.claimedAt)}` : "jalan");
+      const expiry = stepExpiryMs(step);
+      if (Number.isFinite(expiry)) {
+        bits.push(`kedaluwarsa ${shortDate(new Date(expiry).toISOString())}${expiry <= nowMs ? " (kedaluwarsa)" : ""}`);
+      }
+    } else bits.push("antre");
+    body.textContent = bits.join(" · ");
+    row.append(mark, body);
+    if (mode === "paralel" && status === "jalan" && canManageTasks()) {
+      const release = document.createElement("button");
+      release.type = "button";
+      release.className = "btn-secondary btn-sm task-release-lock";
+      release.dataset.stepIndex = String(index);
+      release.textContent = `Lepas kunci ${step.agent}`;
+      release.addEventListener("click", () => releaseTaskLock(task.id, index));
+      row.append(release);
+    }
+    list.append(row);
+  });
+  wrap.append(list);
+
+  const holder = lockHolder(task);
+  if (task.lock && typeof task.lock === "object") {
+    const lockLine = document.createElement("p");
+    lockLine.className = "task-lock-info";
+    const since = lockSinceMs(task);
+    const expiry = lockExpiryMs(task);
+    const bits = [`Kunci dipegang ${holder || "?"}`];
+    if (Number.isFinite(since)) bits.push(`sejak ${shortDate(new Date(since).toISOString())}`);
+    if (Number.isFinite(expiry)) {
+      bits.push(`kedaluwarsa ${shortDate(new Date(expiry).toISOString())}${expiry <= nowMs ? " (kedaluwarsa)" : ""}`);
+    }
+    lockLine.textContent = bits.join(" · ");
+    wrap.append(lockLine);
+    if (mode === "berurutan" && canManageTasks()) {
+      const release = document.createElement("button");
+      release.type = "button";
+      release.className = "btn-secondary btn-sm task-release-lock";
+      release.id = "task-release-lock";
+      release.textContent = "Lepas kunci";
+      release.addEventListener("click", () => releaseTaskLock(task.id, null));
+      wrap.append(release);
+    }
+  }
+  return wrap;
+}
+
 function renderTaskDetail() {
   const box = document.getElementById("task-detail");
   box.replaceChildren();
@@ -3283,6 +3473,7 @@ function renderTaskDetail() {
   const info = document.createElement("p");
   info.className = "task-detail-info";
   const bits = [];
+  if (taskSteps(task).length) bits.push(`Mode: ${taskMode(task)}`);
   if (task.lead) bits.push(`Ketua: ${task.lead}`);
   const assignees = Array.isArray(task.assignees) ? task.assignees : [];
   if (assignees.length) bits.push(`Untuk: ${task.allAgents ? "semua agent" : assignees.join(", ")}`);
@@ -3298,6 +3489,9 @@ function renderTaskDetail() {
     detail.textContent = String(task.detail);
     box.append(detail);
   }
+
+  const stepsSection = renderTaskSteps(task);
+  if (stepsSection) box.append(stepsSection);
 
   if (canManageTasks()) {
     if (state.agentDone) {
@@ -3378,7 +3572,15 @@ function renderTaskDetail() {
     const text = document.createElement("span");
     text.className = "task-report-text";
     text.textContent = snippet(message.text, 400);
-    body.append(who, when, text);
+    body.append(who, when);
+    if (isNonHolderReport(task, message)) {
+      const warn = document.createElement("span");
+      warn.className = "task-report-warn";
+      warn.textContent = "⚠️ bukan pemegang kunci";
+      body.append(warn);
+      row.classList.add("is-non-holder");
+    }
+    body.append(text);
     row.append(body);
     row.title = TASKS_ONLY ? "" : "Lompat ke pesan ini di grup";
     if (!TASKS_ONLY) row.addEventListener("click", () => {
@@ -3407,11 +3609,90 @@ function renderTaskDetail() {
   }
 }
 
+// v4.10 form: step editor (order + optional label per picked agent).
+function renderTaskStepEditor() {
+  const wrap = document.getElementById("task-in-steps");
+  if (!wrap) return;
+  wrap.replaceChildren();
+  wrap.hidden = taskStepOrder.length === 0;
+  taskStepOrder.forEach((step, index) => {
+    const row = document.createElement("div");
+    row.className = "task-step-edit";
+    row.dataset.agent = step.agent;
+    const num = document.createElement("span");
+    num.className = "task-step-edit-num";
+    num.textContent = `${index + 1}.`;
+    const who = document.createElement("span");
+    who.className = "task-step-edit-agent";
+    who.textContent = step.agent;
+    const input = document.createElement("input");
+    input.type = "text";
+    input.className = "login-input task-step-edit-label";
+    input.maxLength = 60;
+    input.placeholder = "Label langkah (opsional)";
+    input.setAttribute("aria-label", `Label langkah ${step.agent}`);
+    input.value = step.label || "";
+    input.addEventListener("input", () => {
+      step.label = input.value.slice(0, 60);
+      taskStepLabels[step.agent] = step.label;
+    });
+    const up = document.createElement("button");
+    up.type = "button";
+    up.className = "btn-secondary btn-sm task-step-move";
+    up.dataset.move = "up";
+    up.textContent = "↑";
+    up.title = `Naikkan ${step.agent}`;
+    up.setAttribute("aria-label", `Naikkan langkah ${step.agent}`);
+    up.disabled = index === 0;
+    up.addEventListener("click", () => moveTaskStep(index, -1));
+    const down = document.createElement("button");
+    down.type = "button";
+    down.className = "btn-secondary btn-sm task-step-move";
+    down.dataset.move = "down";
+    down.textContent = "↓";
+    down.title = `Turunkan ${step.agent}`;
+    down.setAttribute("aria-label", `Turunkan langkah ${step.agent}`);
+    down.disabled = index === taskStepOrder.length - 1;
+    down.addEventListener("click", () => moveTaskStep(index, 1));
+    row.append(num, who, input, up, down);
+    wrap.append(row);
+  });
+}
+function moveTaskStep(index, delta) {
+  const target = index + delta;
+  if (target < 0 || target >= taskStepOrder.length) return;
+  const [moved] = taskStepOrder.splice(index, 1);
+  taskStepOrder.splice(target, 0, moved);
+  renderTaskStepEditor();
+}
+// Keep step order in sync with the checkboxes. New picks slot in by agent-list
+// order (the initial order), existing order/labels are preserved.
+function syncTaskStepsFromPicks(agents) {
+  const checked = [...document.querySelectorAll("#task-in-agents input[type=checkbox]")]
+    .filter((box) => box.checked && box.value !== "__semua__").map((box) => box.value);
+  const listOrder = agents.map((a) => a.name);
+  taskStepOrder = taskStepOrder.filter((step) => checked.includes(step.agent));
+  for (const name of checked) {
+    if (taskStepOrder.some((step) => step.agent === name)) continue;
+    const entry = { agent: name, label: taskStepLabels[name] || "" };
+    const myIdx = listOrder.indexOf(name);
+    const at = taskStepOrder.findIndex((step) => listOrder.indexOf(step.agent) > myIdx);
+    if (at < 0) taskStepOrder.push(entry); else taskStepOrder.splice(at, 0, entry);
+  }
+  renderTaskStepEditor();
+}
+
 function openTaskForm() {
   if (!canManageTasks()) return;
   document.getElementById("task-in-title").value = "";
   document.getElementById("task-in-detail").value = "";
   document.getElementById("task-in-due").value = "";
+  taskStepOrder = [];
+  taskStepLabels = {};
+  for (const radio of document.querySelectorAll('input[name="task-in-mode"]')) {
+    radio.checked = radio.value === "berurutan";
+  }
+  renderTaskStepEditor();
   const picks = document.getElementById("task-in-agents");
   picks.replaceChildren();
   const agents = agentMembers();
@@ -3429,8 +3710,14 @@ function openTaskForm() {
   };
   const all = makePick("__semua__", "Semua agent", "task-pick-all");
   const boxes = agents.map((agent) => makePick(agent.name, agent.name));
-  all.addEventListener("change", () => { for (const box of boxes) box.checked = all.checked; });
-  for (const box of boxes) box.addEventListener("change", () => { all.checked = boxes.length > 0 && boxes.every((b) => b.checked); });
+  all.addEventListener("change", () => {
+    for (const box of boxes) box.checked = all.checked;
+    syncTaskStepsFromPicks(agents);
+  });
+  for (const box of boxes) box.addEventListener("change", () => {
+    all.checked = boxes.length > 0 && boxes.every((b) => b.checked);
+    syncTaskStepsFromPicks(agents);
+  });
   if (!agents.length) {
     const none = document.createElement("p");
     none.className = "login-hint";
@@ -3461,7 +3748,23 @@ function taskAnnouncement(task) {
   if (task.assignees.length) who.push(`Untuk: ${task.allAgents ? "@semua" : task.assignees.map((n) => `@${n}`).join(", ")}`);
   if (task.due) who.push(`Tenggat: ${task.due}`);
   if (who.length) lines.push(who.join(" · "));
-  lines.push(`Lapor di grup dengan menyebut #${task.id}. Tandai selesai dengan '#${task.id} selesai'.`);
+  const steps = taskSteps(task);
+  if (steps.length) {
+    const mode = taskMode(task);
+    const parts = steps.map((step, i) => {
+      const label = String(step.label || "").trim();
+      return `${i + 1}. @${step.agent}${label ? ` — ${label}` : ""}`;
+    });
+    lines.push(`Langkah (${mode}): ${parts.join(mode === "berurutan" ? " → " : " · ")}`);
+    if (mode === "berurutan") {
+      lines.push(`Giliran pertama (@${steps[0].agent}): jalankan bridge-v4.sh ambil ${task.id}, kumpul file hasil, lalu bridge-v4.sh langkah ${task.id} selesai. Agent berikutnya tunggu gilirannya.`);
+    } else {
+      lines.push(`Setiap agent ambil langkahnya sendiri: bridge-v4.sh ambil ${task.id}, kumpul file hasil, lalu bridge-v4.sh langkah ${task.id} selesai.`);
+    }
+    lines.push(`Lapor di grup dengan menyebut #${task.id}.`);
+  } else {
+    lines.push(`Lapor di grup dengan menyebut #${task.id}. Tandai selesai dengan '#${task.id} selesai'.`);
+  }
   return lines.join("\n");
 }
 
@@ -3471,12 +3774,28 @@ async function createTask() {
   const detail = document.getElementById("task-in-detail").value.trim().slice(0, 2000);
   const due = document.getElementById("task-in-due").value.trim();
   const lead = document.getElementById("task-in-lead").value;
+  const modeRadio = document.querySelector('input[name="task-in-mode"]:checked');
+  const mode = modeRadio && modeRadio.value === "paralel" ? "paralel" : "berurutan";
   const checked = [...document.querySelectorAll("#task-in-agents input[type=checkbox]")].filter((box) => box.checked).map((box) => box.value);
-  const allAgents = checked.includes("__semua__");
-  let assignees = allAgents ? agentMembers().map((m) => m.name) : checked.filter((name) => name !== "__semua__");
-  if (lead && !assignees.includes(lead)) assignees = [lead, ...assignees];
+  const agents = agentMembers();
+  // Reconcile with the DOM in case picks were toggled without a change event;
+  // "Semua agent" fills the steps with every agent.
+  if (checked.includes("__semua__")) {
+    for (const box of document.querySelectorAll("#task-in-agents input[type=checkbox]")) box.checked = true;
+  }
+  syncTaskStepsFromPicks(agents);
+  const steps = taskStepOrder.map((step) => ({
+    agent: step.agent,
+    label: String(step.label || "").trim().slice(0, 60),
+    status: "antre"
+  }));
+  // v4.10: assignees are exactly the step agents, in step order. The lead is
+  // a separate field and only becomes a step when also ticked.
+  const assignees = steps.map((step) => step.agent);
+  const allAgents = agents.length > 0 && assignees.length === agents.length &&
+    agents.every((agent) => assignees.includes(agent.name));
   if (!title) { setError("Tulis judul tugas dulu."); return; }
-  if (!assignees.length) { setError("Pilih minimal satu agent atau ketua."); return; }
+  if (!assignees.length) { setError("Pilih minimal satu agent untuk langkah tugas."); return; }
 
   const random = Math.floor(Math.random() * 0xffffff).toString(16).padStart(6, "0");
   const cid = `${config.name}-task-${Date.now()}-${random}`;
@@ -3496,6 +3815,7 @@ async function createTask() {
           ...docToUpdate.messages.map((message) => Number(message && message.id) || 0), 0) + 1;
         const task = {
           id, title, detail, lead: lead || "", assignees, allAgents,
+          mode, steps, lock: null,
           status: "baru", createdAt: now, createdBy: config.name, updatedAt: now,
           due: due || "", msgId, cid
         };
@@ -3549,6 +3869,53 @@ async function setTaskStatus(id, status) {
     });
     render(doc);
     setStatus(`Tugas #${wanted}: ${TASK_STATUS_LABEL[status]}.`);
+  } catch (error) {
+    setError(error.message);
+  } finally {
+    taskWriteBusy = false;
+    busy = false;
+  }
+}
+
+// v4.10 Owner force-release: lock=null and the holder's running step (or, in
+// parallel mode, the chosen running step) goes back to "antre".
+async function releaseTaskLock(id, stepIndex) {
+  if (!config || taskWriteBusy || busy || !canManageTasks()) return;
+  const wanted = Number(id);
+  const task = taskById(wanted);
+  if (!task || !taskSteps(task).length) return;
+  const mode = taskMode(task);
+  const holder = lockHolder(task);
+  if (mode === "berurutan" && !(task.lock && typeof task.lock === "object")) return;
+  const now = new Date().toISOString();
+  taskWriteBusy = true;
+  busy = true;
+  setError("");
+  try {
+    const doc = await writeWithRetry({
+      apply(docToUpdate) {
+        if (!Array.isArray(docToUpdate.tasks)) return;
+        docToUpdate.tasks = docToUpdate.tasks.map((item) => {
+          if (!item || Number(item.id) !== wanted) return item;
+          const steps = (Array.isArray(item.steps) ? item.steps : []).map((step, index) => {
+            const isTarget = step && stepStatus(step) === "jalan" &&
+              (mode === "paralel" ? index === stepIndex : (!holder || step.agent === holder));
+            if (!isTarget) return step;
+            const reset = { ...step, status: "antre" };
+            delete reset.claimedAt;
+            return reset;
+          });
+          return { ...item, steps, lock: null, updatedAt: now, updatedBy: config.name };
+        });
+      },
+      verify: (verified) => Array.isArray(verified.tasks) && verified.tasks.some((item) =>
+        item && Number(item.id) === wanted && item.lock === null &&
+        (mode !== "paralel" || !Array.isArray(item.steps) || !item.steps[stepIndex] ||
+          stepStatus(item.steps[stepIndex]) === "antre"))
+    });
+    render(doc);
+    renderTaskPanel();
+    setStatus(`Kunci tugas #${wanted} dilepas.`);
   } catch (error) {
     setError(error.message);
   } finally {

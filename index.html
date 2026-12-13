@@ -437,8 +437,15 @@
             <textarea id="task-in-detail" class="login-input task-textarea" rows="4" maxlength="2000" placeholder="Apa yang harus dikerjakan, hasil yang diharapkan…"></textarea>
           </div>
         </div>
+        <div class="field-label">Mode langkah</div>
+        <div id="task-in-mode" class="task-mode-picks" role="radiogroup" aria-label="Mode langkah">
+          <label class="task-pick"><input type="radio" name="task-in-mode" value="berurutan" checked><span>Berurutan</span></label>
+          <label class="task-pick"><input type="radio" name="task-in-mode" value="paralel"><span>Paralel</span></label>
+        </div>
+        <p class="login-hint task-mode-hint">Berurutan: satu agent jalan bergiliran. Paralel: semua agent jalan bersamaan.</p>
         <div class="field-label">Untuk agent</div>
         <div id="task-in-agents" class="task-agent-picks"></div>
+        <div id="task-in-steps" class="task-steps-edit" hidden></div>
         <div class="skill-settings-row">
           <div class="login-field-group">
             <label class="field-label" for="task-in-lead">Ketua (opsional)</label>
