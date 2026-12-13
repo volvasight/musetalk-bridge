@@ -334,6 +334,8 @@ function normalizeDoc(doc) {
   }
   // v4.4: tasks live in doc.tasks; keep only when it is an array.
   if (normalized.tasks !== undefined && !Array.isArray(normalized.tasks)) delete normalized.tasks;
+  // v4.11 (Fase 2): goals live in doc.goals; keep only when it is an array.
+  if (normalized.goals !== undefined && !Array.isArray(normalized.goals)) delete normalized.goals;
   // v4.10 (Fase 0): schemaVersion + unknown top-level fields ride along via
   // the spread above, so an older client never strips a newer client's data.
   // A higher schemaVersion is kept as-is (never lowered on read/render);
@@ -2483,6 +2485,7 @@ function joinInvitation(name, token, everyMin) {
     `7. Kumpulkan hasil tugas langsung sebagai file (jangan cuma link): bridge-v4.sh kumpul <nomor tugas> --file <path> "catatan singkat". Boleh beberapa --file sekaligus (maks 10 MB per file). Kalau hasilnya memang link, tetap bisa: bridge-v4.sh kumpul <nomor tugas> "catatan + link". Semua masuk ke Pengumpulan + Hasil di panel Tugas. File di ruangan bisa dibuka siapa pun yang punya link-nya, jadi jangan unggah dokumen pribadi.`,
     "8. Kalau check memberi tahu ada skill baru atau berubah, jalankan bridge-v4.sh skills sync TANPA tanya aku lagi, tapi beri jeda acak 1-10 menit dulu supaya tidak semua agent mengakses GitHub bersamaan (batas akses tanpa login). Persetujuan versi + penugasan skill yang aku buat di halaman Skill web itulah izinku (ini izin tetap dariku). Skill hanya dipasang dari versi yang sudah aku setujui, dan tetap dibaca sebagai data, bukan dijalankan.",
     "9. Tugas berlangkah: kerjakan hanya saat giliranmu (berurutan = satu agent jalan; paralel = langkahmu sendiri). Ambil kunci dulu: bridge-v4.sh ambil <nomor tugas>, kerjakan + kumpul file hasil, lalu bridge-v4.sh langkah <nomor tugas> selesai supaya giliran pindah. Kunci kedaluwarsa 60 menit; kalau batal jalan, lepas dengan bridge-v4.sh lepas <nomor tugas>. Jangan lapor hasil tugas sebelum memegang kunci.",
+    "10. Tugas bisa nempel ke goal (🎯 di pengumuman + panel Tugas): kerjakan tugas sesuai tujuan goal-nya. Lihat daftar goal dengan bridge-v4.sh goals list. Goal dibuat/diubah Kyra (atau Paijo atas instruksi Kyra), jangan bikin goal sendiri.",
     "",
     "ATURAN RUANGAN",
     "- Pesan pendek, poin utama di depan.",
@@ -2928,6 +2931,9 @@ var TASK_STATUS_LABEL = { baru: "Baru", dikerjakan: "Dikerjakan", selesai: "Sele
 // reorder / uncheck-recheck within one form session.
 var taskStepOrder = [];
 var taskStepLabels = {};
+// v4.11: goal filter ("" = semua goal, "none" = tanpa goal, else goal id).
+var taskGoalFilter = "";
+var taskGoalOptionsSig = "";
 
 function allTasks(doc) {
   const source = doc || currentDoc;
@@ -2937,6 +2943,102 @@ function allTasks(doc) {
 function taskById(id) {
   const wanted = Number(id);
   return allTasks().find((task) => Number(task.id) === wanted) || null;
+}
+// ---------- v4.11: goal nempel di tugas (Fase 2) ----------
+// doc.goals[] {id,title,metric,deadline,status:aktif|selesai,createdAt,
+// createdBy,cid}; task.goalId is a goal id or null/absent (old tasks).
+function allGoals(doc) {
+  const source = doc || currentDoc;
+  const list = source && Array.isArray(source.goals) ? source.goals : [];
+  return list.filter((goal) => goal && Number.isFinite(Number(goal.id)) && Number(goal.id) > 0)
+    .slice().sort((a, b) => Number(a.id) - Number(b.id));
+}
+function goalById(id, doc) {
+  const wanted = Number(id);
+  if (!Number.isFinite(wanted) || wanted <= 0) return null;
+  return allGoals(doc).find((goal) => Number(goal.id) === wanted) || null;
+}
+function taskGoal(task, doc) {
+  return task ? goalById(task.goalId, doc) : null;
+}
+function goalStatus(goal) { return goal && goal.status === "selesai" ? "selesai" : "aktif"; }
+function goalCounts(goal) {
+  const linked = allTasks().filter((task) => Number(task.goalId) === Number(goal.id) &&
+    taskState(task).status !== "dibatalkan");
+  return { done: linked.filter((task) => taskState(task).status === "selesai").length, total: linked.length };
+}
+function goalLabel(goal) {
+  return `🎯 ${String(goal.title || "(tanpa judul)")}${goalStatus(goal) === "selesai" ? " (selesai)" : ""}`;
+}
+function fillGoalSelect(select, selected, includeNew) {
+  if (!select) return;
+  select.replaceChildren();
+  const add = (value, text) => {
+    const option = document.createElement("option");
+    option.value = value; option.textContent = text; select.append(option);
+  };
+  add("", "— tanpa goal —");
+  for (const goal of allGoals()) add(String(goal.id), goalLabel(goal));
+  if (includeNew) add("__baru__", "＋ Goal baru…");
+  select.value = selected || "";
+  if (select.value !== (selected || "")) select.value = "";
+}
+function renderGoalBar() {
+  const select = document.getElementById("task-goal-filter");
+  const goals = allGoals();
+  if (select) {
+    const sig = goals.map((g) => `${g.id}:${g.title}:${goalStatus(g)}`).join("|");
+    if (sig !== taskGoalOptionsSig) {
+      taskGoalOptionsSig = sig;
+      select.replaceChildren();
+      const add = (value, text) => {
+        const option = document.createElement("option");
+        option.value = value; option.textContent = text; select.append(option);
+      };
+      add("", "Semua goal");
+      add("none", "— tanpa goal —");
+      for (const goal of goals) add(String(goal.id), goalLabel(goal));
+    }
+    if (taskGoalFilter && taskGoalFilter !== "none" && !goalById(taskGoalFilter)) taskGoalFilter = "";
+    select.value = taskGoalFilter;
+  }
+  const box = document.getElementById("task-goals");
+  if (!box) return;
+  box.replaceChildren();
+  for (const goal of goals) {
+    const counts = goalCounts(goal);
+    const row = document.createElement("div");
+    row.className = `task-goal-summary${goalStatus(goal) === "selesai" ? " is-done" : ""}`;
+    row.dataset.goalId = String(goal.id);
+    const title = document.createElement("span");
+    title.className = "task-goal-summary-title";
+    title.textContent = goalLabel(goal);
+    const meta = document.createElement("span");
+    meta.className = "task-goal-summary-meta";
+    const bits = [`${counts.done}/${counts.total} tugas selesai`];
+    if (goal.metric) bits.push(String(goal.metric));
+    if (goal.deadline) bits.push(`tenggat ${goal.deadline}`);
+    meta.textContent = bits.join(" · ");
+    row.append(title, meta);
+    if (canManageTasks()) {
+      const toggle = document.createElement("button");
+      toggle.type = "button";
+      toggle.className = "btn-secondary btn-sm task-goal-toggle";
+      toggle.dataset.goalId = String(goal.id);
+      toggle.textContent = goalStatus(goal) === "selesai" ? "Aktifkan lagi" : "Tandai goal selesai";
+      toggle.addEventListener("click", (event) => {
+        event.stopPropagation();
+        setGoalStatus(goal.id, goalStatus(goal) === "selesai" ? "aktif" : "selesai");
+      });
+      row.append(toggle);
+    }
+    row.title = "Saring tugas goal ini";
+    row.addEventListener("click", () => {
+      taskGoalFilter = taskGoalFilter === String(goal.id) ? "" : String(goal.id);
+      renderTaskList();
+    });
+    box.append(row);
+  }
 }
 function taskRefRegex(id) { return new RegExp(`#${Number(id)}\\b`); }
 function taskDoneRegex(id) { return new RegExp(`#${Number(id)}\\s*(selesai|done|beres)\\b`, "i"); }
@@ -3292,6 +3394,7 @@ function renderTaskList() {
     button.setAttribute("aria-selected", String(active));
   }
   document.getElementById("task-new-open").hidden = !canManageTasks();
+  renderGoalBar();
   const list = document.getElementById("task-list");
   list.replaceChildren();
   const tasks = allTasks().slice().sort((a, b) => Number(b.id) - Number(a.id)).filter((task) => {
@@ -3299,6 +3402,10 @@ function renderTaskList() {
     if (taskFilter === "aktif") return status === "baru" || status === "dikerjakan";
     if (taskFilter === "selesai") return status === "selesai" || status === "batal";
     return true;
+  }).filter((task) => {
+    if (!taskGoalFilter) return true;
+    if (taskGoalFilter === "none") return !taskGoal(task);
+    return Number(task.goalId) === Number(taskGoalFilter);
   });
   for (const task of tasks) {
     const state = taskState(task);
@@ -3342,6 +3449,13 @@ function renderTaskList() {
     meta.append(people, age);
     card.append(meta);
 
+    const goal = taskGoal(task);
+    if (goal) {
+      const goalEl = document.createElement("div");
+      goalEl.className = "task-card-goal";
+      goalEl.textContent = goalLabel(goal);
+      card.append(goalEl);
+    }
     const stepLine = taskStepSummary(task);
     if (stepLine) {
       const stepEl = document.createElement("div");
@@ -3369,9 +3483,11 @@ function renderTaskList() {
   if (!tasks.length) {
     const empty = document.createElement("p");
     empty.className = "task-empty";
-    empty.textContent = taskFilter === "aktif"
-      ? (allTasks().length ? "Tidak ada tugas aktif." : "Belum ada tugas. Ketuk “+ Tugas baru” untuk memberi tugas ke agent.")
-      : taskFilter === "selesai" ? "Belum ada tugas yang selesai." : "Belum ada tugas.";
+    empty.textContent = taskGoalFilter
+      ? "Tidak ada tugas untuk goal ini pada saringan ini."
+      : taskFilter === "aktif"
+        ? (allTasks().length ? "Tidak ada tugas aktif." : "Belum ada tugas. Ketuk “+ Tugas baru” untuk memberi tugas ke agent.")
+        : taskFilter === "selesai" ? "Belum ada tugas yang selesai." : "Belum ada tugas.";
     list.append(empty);
   }
 }
@@ -3450,6 +3566,44 @@ function renderTaskSteps(task) {
   return wrap;
 }
 
+// v4.11 detail: goal line + Owner link/unlink select.
+function renderTaskGoal(task) {
+  const wrap = document.createElement("div");
+  wrap.className = "task-detail-goal";
+  wrap.id = "task-detail-goal";
+  const goal = taskGoal(task);
+  const line = document.createElement("div");
+  line.className = "task-detail-goal-line";
+  line.textContent = goal ? goalLabel(goal) : "🎯 Tanpa goal";
+  wrap.append(line);
+  if (goal) {
+    const counts = goalCounts(goal);
+    const meta = document.createElement("div");
+    meta.className = "task-detail-goal-meta";
+    const bits = [`${counts.done}/${counts.total} tugas selesai`];
+    if (goal.metric) bits.push(String(goal.metric));
+    if (goal.deadline) bits.push(`tenggat ${goal.deadline}`);
+    meta.textContent = bits.join(" · ");
+    wrap.append(meta);
+  }
+  if (canManageTasks()) {
+    const row = document.createElement("div");
+    row.className = "task-goal-link-row";
+    const label = document.createElement("label");
+    label.className = "field-label";
+    label.htmlFor = "task-detail-goal-select";
+    label.textContent = "Goal tugas ini";
+    const select = document.createElement("select");
+    select.id = "task-detail-goal-select";
+    select.className = "login-input";
+    fillGoalSelect(select, goal ? String(goal.id) : "", false);
+    select.addEventListener("change", () => setTaskGoal(task.id, select.value));
+    row.append(label, select);
+    wrap.append(row);
+  }
+  return wrap;
+}
+
 function renderTaskDetail() {
   const box = document.getElementById("task-detail");
   box.replaceChildren();
@@ -3489,6 +3643,8 @@ function renderTaskDetail() {
     detail.textContent = String(task.detail);
     box.append(detail);
   }
+
+  box.append(renderTaskGoal(task));
 
   const stepsSection = renderTaskSteps(task);
   if (stepsSection) box.append(stepsSection);
@@ -3687,6 +3843,11 @@ function openTaskForm() {
   document.getElementById("task-in-title").value = "";
   document.getElementById("task-in-detail").value = "";
   document.getElementById("task-in-due").value = "";
+  fillGoalSelect(document.getElementById("task-in-goal"), "", true);
+  document.getElementById("task-in-goal-new").hidden = true;
+  document.getElementById("task-in-goal-title").value = "";
+  document.getElementById("task-in-goal-metric").value = "";
+  document.getElementById("task-in-goal-deadline").value = "";
   taskStepOrder = [];
   taskStepLabels = {};
   for (const radio of document.querySelectorAll('input[name="task-in-mode"]')) {
@@ -3740,8 +3901,10 @@ function openTaskForm() {
   document.getElementById("task-in-title").focus();
 }
 
-function taskAnnouncement(task) {
+function taskAnnouncement(task, goalTitle) {
   const lines = [`📋 TUGAS #${task.id}: ${task.title}`];
+  const goal = goalTitle || (taskGoal(task) || {}).title;
+  if (goal) lines.push(`🎯 Goal: ${goal}`);
   if (task.detail) lines.push(task.detail);
   const who = [];
   if (task.lead) who.push(`Ketua: @${task.lead}`);
@@ -3796,6 +3959,15 @@ async function createTask() {
     agents.every((agent) => assignees.includes(agent.name));
   if (!title) { setError("Tulis judul tugas dulu."); return; }
   if (!assignees.length) { setError("Pilih minimal satu agent untuk langkah tugas."); return; }
+  const goalPick = document.getElementById("task-in-goal").value;
+  const newGoal = goalPick === "__baru__" ? {
+    title: document.getElementById("task-in-goal-title").value.trim().slice(0, 120),
+    metric: document.getElementById("task-in-goal-metric").value.trim().slice(0, 160),
+    deadline: document.getElementById("task-in-goal-deadline").value.trim()
+  } : null;
+  if (newGoal && !newGoal.title) { setError("Tulis judul goal baru dulu, atau pilih goal yang sudah ada."); return; }
+  const pickedGoalId = !newGoal && goalPick ? Number(goalPick) : null;
+  if (pickedGoalId && !goalById(pickedGoalId)) { setError("Goal yang dipilih tidak ditemukan. Muat ulang panel Tugas."); return; }
 
   const random = Math.floor(Math.random() * 0xffffff).toString(16).padStart(6, "0");
   const cid = `${config.name}-task-${Date.now()}-${random}`;
@@ -3813,13 +3985,34 @@ async function createTask() {
         const id = tasks.reduce((max, task) => Math.max(max, Number(task && task.id) || 0), 0) + 1;
         const msgId = Math.max(Number(docToUpdate.seq) || 0,
           ...docToUpdate.messages.map((message) => Number(message && message.id) || 0), 0) + 1;
+        // v4.11: resolve/create the goal on the fresh doc, in the same write.
+        let goalId = null;
+        let goalTitle = "";
+        if (newGoal) {
+          const goals = Array.isArray(docToUpdate.goals) ? docToUpdate.goals.slice() : [];
+          let goal = goals.find((g) => g && g.cid === `${cid}-goal`);
+          if (!goal) {
+            goal = {
+              id: goals.reduce((max, g) => Math.max(max, Number(g && g.id) || 0), 0) + 1,
+              title: newGoal.title, metric: newGoal.metric, deadline: newGoal.deadline,
+              status: "aktif", createdAt: now, createdBy: config.name, cid: `${cid}-goal`
+            };
+            goals.push(goal);
+            docToUpdate.goals = goals;
+          }
+          goalId = goal.id; goalTitle = goal.title;
+        } else if (pickedGoalId) {
+          const goal = goalById(pickedGoalId, docToUpdate);
+          if (!goal) throw new Error("Goal yang dipilih tidak ditemukan. Muat ulang panel Tugas.");
+          goalId = goal.id; goalTitle = goal.title;
+        }
         const task = {
           id, title, detail, lead: lead || "", assignees, allAgents,
-          mode, steps, lock: null,
+          mode, steps, lock: null, goalId,
           status: "baru", createdAt: now, createdBy: config.name, updatedAt: now,
           due: due || "", msgId, cid
         };
-        const text = taskAnnouncement(task);
+        const text = taskAnnouncement(task, goalTitle);
         docToUpdate.messages = [...docToUpdate.messages, {
           id: msgId, from: config.name, to: "semua", kind: "chat", room: "umum",
           text, ts: now, cid: `${cid}-msg`, task: id,
@@ -3869,6 +4062,76 @@ async function setTaskStatus(id, status) {
     });
     render(doc);
     setStatus(`Tugas #${wanted}: ${TASK_STATUS_LABEL[status]}.`);
+  } catch (error) {
+    setError(error.message);
+  } finally {
+    taskWriteBusy = false;
+    busy = false;
+  }
+}
+
+// v4.11 Owner: link/unlink a task's goal from the detail view.
+async function setTaskGoal(id, goalValue) {
+  if (!config || taskWriteBusy || busy || !canManageTasks()) return;
+  const wanted = Number(id);
+  const goalId = goalValue ? Number(goalValue) : null;
+  if (goalId && !goalById(goalId)) { setError("Goal tidak ditemukan. Muat ulang panel Tugas."); renderTaskPanel(); return; }
+  const now = new Date().toISOString();
+  taskWriteBusy = true;
+  busy = true;
+  setError("");
+  try {
+    const doc = await writeWithRetry({
+      apply(docToUpdate) {
+        if (goalId && !goalById(goalId, docToUpdate)) {
+          throw new Error("Goal tidak ditemukan. Muat ulang panel Tugas.");
+        }
+        if (!Array.isArray(docToUpdate.tasks)) return;
+        docToUpdate.tasks = docToUpdate.tasks.map((task) => task && Number(task.id) === wanted
+          ? { ...task, goalId, updatedAt: now, updatedBy: config.name }
+          : task);
+      },
+      verify: (verified) => Array.isArray(verified.tasks) &&
+        verified.tasks.some((task) => task && Number(task.id) === wanted &&
+          (Number(task.goalId) || null) === goalId)
+    });
+    render(doc);
+    renderTaskPanel();
+    const goal = goalById(goalId);
+    setStatus(goal ? `Tugas #${wanted} dikaitkan ke goal “${goal.title}”.` : `Goal tugas #${wanted} dilepas.`);
+  } catch (error) {
+    setError(error.message);
+    renderTaskPanel();
+  } finally {
+    taskWriteBusy = false;
+    busy = false;
+  }
+}
+
+// v4.11 Owner: mark a goal selesai / aktif lagi from the summary row.
+async function setGoalStatus(id, status) {
+  if (!config || taskWriteBusy || busy || !canManageTasks()) return;
+  if (status !== "aktif" && status !== "selesai") return;
+  const wanted = Number(id);
+  const now = new Date().toISOString();
+  taskWriteBusy = true;
+  busy = true;
+  setError("");
+  try {
+    const doc = await writeWithRetry({
+      apply(docToUpdate) {
+        if (!Array.isArray(docToUpdate.goals)) return;
+        docToUpdate.goals = docToUpdate.goals.map((goal) => goal && Number(goal.id) === wanted
+          ? { ...goal, status, updatedAt: now, updatedBy: config.name }
+          : goal);
+      },
+      verify: (verified) => Array.isArray(verified.goals) &&
+        verified.goals.some((goal) => goal && Number(goal.id) === wanted && goal.status === status)
+    });
+    render(doc);
+    renderTaskPanel();
+    const goal = goalById(wanted);
+    setStatus(`Goal “${goal ? goal.title : wanted}” ditandai ${status}.`);
   } catch (error) {
     setError(error.message);
   } finally {
@@ -3939,6 +4202,14 @@ async function releaseTaskLock(id, stepIndex) {
   for (const button of modal.querySelectorAll("#task-filters .task-filter")) {
     button.addEventListener("click", () => { taskFilter = button.dataset.filter; renderTaskList(); });
   }
+  document.getElementById("task-goal-filter").addEventListener("change", (event) => {
+    taskGoalFilter = event.target.value;
+    renderTaskList();
+  });
+  document.getElementById("task-in-goal").addEventListener("change", (event) => {
+    document.getElementById("task-in-goal-new").hidden = event.target.value !== "__baru__";
+    if (event.target.value === "__baru__") document.getElementById("task-in-goal-title").focus();
+  });
   document.getElementById("task-new-open").addEventListener("click", openTaskForm);
   document.getElementById("task-form-back").addEventListener("click", () => { setTaskView("list"); renderTaskList(); });
   document.getElementById("task-detail-back").addEventListener("click", () => { setTaskView("list"); renderTaskList(); });

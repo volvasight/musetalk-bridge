@@ -941,3 +941,25 @@ select.login-input option { background: var(--surface-2); color: var(--text); }
 .tasks-only #task-modal .task-sheet { max-width: none; width: 100%; min-height: 100%; height: 100%; border-radius: 0; border: 0; box-shadow: none; overflow-y: auto; margin: 0; }
 .tasks-only #task-modal .modal-cancel { display: none; }
 .tasks-only .task-report { cursor: default; }
+
+/* v4.11: goal nempel di tugas (Fase 2) */
+.task-goal-bar { display: flex; align-items: center; gap: 8px; margin: 0 0 8px; }
+.task-goal-bar .field-label { margin: 0; }
+.task-goal-filter { flex: 1; min-width: 0; }
+.task-goals { display: flex; flex-direction: column; gap: 6px; margin: 0 0 12px; }
+.task-goals:empty { margin: 0; }
+.task-goal-summary { display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  padding: 8px 10px; border: 1px solid var(--outline); border-radius: 12px;
+  background: var(--surface-2, rgba(127,127,127,.08)); font-size: 12.5px; overflow-wrap: anywhere; }
+.task-goal-summary.is-done { opacity: .65; }
+.task-goal-summary-title { font-weight: 700; }
+.task-goal-summary-meta { color: var(--text-3); }
+.task-goal-summary .task-goal-toggle { margin-left: auto; }
+.task-card-goal { font-size: 12.5px; font-weight: 600; overflow-wrap: anywhere; }
+.task-goal-new { border: 1px dashed var(--outline); border-radius: 12px; padding: 10px; margin: 0 0 12px; }
+.task-detail-goal { margin-bottom: 12px; }
+.task-detail-goal-line { font-weight: 700; overflow-wrap: anywhere; }
+.task-detail-goal-meta { color: var(--text-3); font-size: 12.5px; overflow-wrap: anywhere; }
+.task-goal-link-row { display: flex; align-items: center; gap: 8px; margin-top: 8px; flex-wrap: wrap; }
+.task-goal-link-row .field-label { margin: 0; }
+.task-goal-link-row select { flex: 1; min-width: 160px; }

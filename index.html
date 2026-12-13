@@ -414,6 +414,11 @@
           <button class="task-filter" type="button" role="tab" data-filter="selesai" aria-selected="false">Selesai</button>
           <button class="task-filter" type="button" role="tab" data-filter="semua" aria-selected="false">Semua</button>
         </div>
+        <div class="task-goal-bar">
+          <label class="field-label" for="task-goal-filter">Goal</label>
+          <select id="task-goal-filter" class="login-input task-goal-filter" aria-label="Saring tugas per goal"></select>
+        </div>
+        <div id="task-goals" class="task-goals" aria-label="Ringkasan goal"></div>
         <div id="task-list" class="task-list" role="list" aria-label="Daftar tugas"></div>
         <div class="rename-actions">
           <button class="btn-secondary modal-cancel" type="button">Tutup</button>
@@ -435,6 +440,34 @@
           <label class="field-label" for="task-in-detail">Detail</label>
           <div class="login-input-wrap task-textarea-wrap">
             <textarea id="task-in-detail" class="login-input task-textarea" rows="4" maxlength="2000" placeholder="Apa yang harus dikerjakan, hasil yang diharapkan…"></textarea>
+          </div>
+        </div>
+        <div class="login-field-group">
+          <label class="field-label" for="task-in-goal">Goal (opsional)</label>
+          <div class="login-input-wrap">
+            <select id="task-in-goal" class="login-input"></select>
+          </div>
+        </div>
+        <div id="task-in-goal-new" class="task-goal-new" hidden>
+          <div class="login-field-group">
+            <label class="field-label" for="task-in-goal-title">Judul goal baru</label>
+            <div class="login-input-wrap">
+              <input id="task-in-goal-title" class="login-input" type="text" maxlength="120" autocomplete="off" placeholder="Mis. Tes niche 7 hari">
+            </div>
+          </div>
+          <div class="skill-settings-row">
+            <div class="login-field-group">
+              <label class="field-label" for="task-in-goal-metric">Metrik (opsional)</label>
+              <div class="login-input-wrap">
+                <input id="task-in-goal-metric" class="login-input" type="text" maxlength="160" autocomplete="off" placeholder="Mis. 5 video/minggu">
+              </div>
+            </div>
+            <div class="login-field-group">
+              <label class="field-label" for="task-in-goal-deadline">Tenggat goal (opsional)</label>
+              <div class="login-input-wrap">
+                <input id="task-in-goal-deadline" class="login-input" type="date">
+              </div>
+            </div>
           </div>
         </div>
         <div class="field-label">Mode langkah</div>

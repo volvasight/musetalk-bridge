@@ -39,6 +39,11 @@
 #        langkah selesai wajib file hasil terkumpul (kumpul N --file).
 #        Mutasi diterapkan ulang ke bacaan fresh + verifikasi sesudah
 #        tulis, pesan grup satu tulisan dengan mutasi tugas.
+#  - v4.11: goal nempel di tugas (Fase 2): doc.goals[] + task.goalId
+#        dipertahankan dari bacaan fresh (klien lama tidak menghapusnya);
+#        perintah goals list (baca saja) menampilkan goal + hitungan
+#        tugas selesai/total. Goal dibuat Kyra di web / Paijo via
+#        musetalk.py goal-create, bukan dari bridge agen.
 #
 # ~/.muse-bridge/config berisi: SB_URL, NAME, TOKEN, dan SALAH SATU dari
 #   MUSE_CONNECTION="custom.musetalk"   (disarankan untuk agent Muse)
@@ -49,7 +54,7 @@ set -euo pipefail
 
 # v4.10: version tanpa perlu config/Supabase (agen diminta lapor versi).
 case "${1:-}" in
-  version|--version|-V) echo "bridge-v4.sh v4.10.0"; exit 0 ;;
+  version|--version|-V) echo "bridge-v4.sh v4.11.0"; exit 0 ;;
 esac
 
 CONF_DIR="${HOME}/.muse-bridge"
@@ -82,6 +87,7 @@ usage() {
   echo "       bridge-v4.sh ambil <nomor tugas>          (klaim langkahku)"
   echo "       bridge-v4.sh langkah <nomor tugas> selesai (wajib kumpul file dulu)"
   echo "       bridge-v4.sh lepas <nomor tugas>           (lepas kunci/langkahku)"
+  echo "       bridge-v4.sh goals list                 (daftar goal + hitungan tugas)"
   echo "       bridge-v4.sh version"
   echo "       bridge-v4.sh members"
   echo "       bridge-v4.sh status [--quota <persen terpakai>] [--reset <YYYY-MM-DD>]"
@@ -90,7 +96,7 @@ usage() {
 
 cmd="${1:-}"
 case "$cmd" in
-  check|post|members|status|skills|kumpul|ambil|langkah|lepas) ;;
+  check|post|members|status|skills|kumpul|ambil|langkah|lepas|goals) ;;
   *) usage; exit 1 ;;
 esac
 shift || true
@@ -166,6 +172,15 @@ case "$cmd" in
     fi
     ;;
 esac
+
+# v4.11: goals list (baca saja, jalur dokumen).
+GOAL_SUB=""
+if [ "$cmd" = "goals" ]; then
+  GOAL_SUB="${1:-}"
+  if [ "$GOAL_SUB" != "list" ] || [ $# -ne 1 ]; then
+    echo "ERR: pakai: bridge-v4.sh goals list" >&2; exit 1
+  fi
+fi
 
 # v4.9: post dengan --file/--task selalu lewat jalur dokumen (adapter Stage 2
 # belum mengenal lampiran/tugas).
@@ -820,7 +835,7 @@ while [ "$attempt" -le 5 ]; do
   api_get > "$WORK/raw.json"
 
   NAME="$NAME" TOKEN="$TOKEN" STATE="$STATE" CMD="$cmd" WORK="$WORK" \
-    TASK_ACTION="$TASK_ACTION" TASK_NO="$TASK_NO" ATTEMPT="$attempt" \
+    TASK_ACTION="$TASK_ACTION" TASK_NO="$TASK_NO" ATTEMPT="$attempt" GOAL_SUB="$GOAL_SUB" \
     STATUS_QUOTA="$STATUS_QUOTA" STATUS_RESET="$STATUS_RESET" SKILLS_MANIFEST="$SKILLS_MANIFEST" python3 <<'PYEOF'
 import datetime
 import json
@@ -1495,11 +1510,33 @@ elif cmd == "check":
             handle.write("\n".join(out))
     with open(path("nowrite"), "w", encoding="utf-8") as handle:
         handle.write("1")
+elif cmd == "goals":
+    # v4.11: baca saja — daftar goal + hitungan tugas selesai/total.
+    goals = [g for g in (doc.get("goals") if isinstance(doc.get("goals"), list) else [])
+             if isinstance(g, dict) and str(g.get("id", "")).isdigit() and int(g["id"]) > 0]
+    goals.sort(key=lambda g: int(g["id"]))
+    if not goals:
+        out.append("belum ada goal")
+    for goal in goals:
+        linked = [t for t in (doc.get("tasks") or [])
+                  if isinstance(t, dict) and str(t.get("goalId", "")) == str(goal["id"])
+                  and t.get("status") != "dibatalkan"]
+        done = sum(1 for t in linked if t.get("status") == "selesai")
+        status = goal.get("status") if goal.get("status") in ("aktif", "selesai") else "aktif"
+        bits = [f"🎯 #{goal['id']} {goal.get('title', '')}", f"[{status}]",
+                f"{done}/{len(linked)} tugas selesai"]
+        if goal.get("metric"): bits.append(str(goal["metric"]))
+        if goal.get("deadline"): bits.append(f"tenggat {goal['deadline']}")
+        out.append(" · ".join(bits))
+    with open(path("out.txt"), "w", encoding="utf-8") as handle:
+        handle.write("\n".join(out))
+    with open(path("nowrite"), "w", encoding="utf-8") as handle:
+        handle.write("1")
 elif cmd == "status":
     previous = me[0].get("status") if isinstance(me[0].get("status"), dict) else {}
     status = dict(previous)  # simpan field yang tidak dikenal
     status["lastCheck"] = now
-    status["client"] = "bridge-v4.10"
+    status["client"] = "bridge-v4.11"
     status.update(skill_status_fields(load_manifest(), doc.get("skills") if isinstance(doc.get("skills"), dict) else {}))
     quota = os.environ.get("STATUS_QUOTA", "")
     if quota:
