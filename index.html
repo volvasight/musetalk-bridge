@@ -419,6 +419,17 @@
           <select id="task-goal-filter" class="login-input task-goal-filter" aria-label="Saring tugas per goal"></select>
         </div>
         <div id="task-goals" class="task-goals" aria-label="Ringkasan goal"></div>
+        <div id="task-quota" class="task-quota" aria-label="Penjaga quota">
+          <div id="task-quota-head" class="task-quota-head"></div>
+          <div id="task-quota-list" class="task-quota-list"></div>
+          <div id="task-quota-edit" class="task-quota-edit" hidden>
+            <label class="field-label" for="task-quota-warn">Peringatan ≥ %</label>
+            <input id="task-quota-warn" class="login-input task-quota-input" type="number" min="1" max="99" step="1" inputmode="numeric">
+            <label class="field-label" for="task-quota-pause">Jeda ≥ %</label>
+            <input id="task-quota-pause" class="login-input task-quota-input" type="number" min="2" max="100" step="1" inputmode="numeric">
+            <button id="task-quota-save" class="btn-secondary btn-sm" type="button">Simpan ambang</button>
+          </div>
+        </div>
         <div id="task-list" class="task-list" role="list" aria-label="Daftar tugas"></div>
         <div class="rename-actions">
           <button class="btn-secondary modal-cancel" type="button">Tutup</button>
@@ -479,6 +490,7 @@
         <div class="field-label">Untuk agent</div>
         <div id="task-in-agents" class="task-agent-picks"></div>
         <div id="task-in-steps" class="task-steps-edit" hidden></div>
+        <div id="task-in-quota-warn" class="task-quota-warn" role="alert" hidden></div>
         <div class="field-label">QC wajib (opsional)</div>
         <div id="task-in-qc" class="task-agent-picks"></div>
         <p class="login-hint task-qc-form-hint">Semua langkah selesai = masuk gerbang QC. Semua QC wajib lolos baru menunggu konfirmasi Owner. Kosongkan semua untuk tanpa gerbang QC.</p>

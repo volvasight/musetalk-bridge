@@ -44,6 +44,12 @@
 #        QC wajib saat status qc/revisi; revisi -> status revisi, file
 #        perbaikan terkumpul membuka lagi qc dan semua QC wajib menilai
 #        ulang; semua lolos -> menunggu-owner, Kyra yang menutup final.
+#  - v4.13: penjaga quota (Fase 4): doc.quotaGuard {warn:80, pause:95}
+#        (Owner mengubah di web); ambil ditolak bila quota diri dari
+#        laporan terakhir >= pause, peringatan tercetak bila >= warn;
+#        perintah quota menampilkan status quota semua agen. Laporan
+#        diri agen (member.status), bukan pengukuran paksa: belum lapor
+#        tidak terblokir. Selesai/kumpul/qc tidak pernah diblokir.
 #  - v4.11: goal nempel di tugas (Fase 2): doc.goals[] + task.goalId
 #        dipertahankan dari bacaan fresh (klien lama tidak menghapusnya);
 #        perintah goals list (baca saja) menampilkan goal + hitungan
@@ -59,7 +65,7 @@ set -euo pipefail
 
 # v4.10: version tanpa perlu config/Supabase (agen diminta lapor versi).
 case "${1:-}" in
-  version|--version|-V) echo "bridge-v4.sh v4.12.0"; exit 0 ;;
+  version|--version|-V) echo "bridge-v4.sh v4.13.0"; exit 0 ;;
 esac
 
 CONF_DIR="${HOME}/.muse-bridge"
@@ -95,6 +101,7 @@ usage() {
   echo "       bridge-v4.sh qc <nomor tugas> lolos [catatan]   (QC wajib saja)"
   echo "       bridge-v4.sh qc <nomor tugas> revisi \"yang harus dibenerin\""
   echo "       bridge-v4.sh goals list                 (daftar goal + hitungan tugas)"
+  echo "       bridge-v4.sh quota                      (status quota semua agen)"
   echo "       bridge-v4.sh version"
   echo "       bridge-v4.sh members"
   echo "       bridge-v4.sh status [--quota <persen terpakai>] [--reset <YYYY-MM-DD>]"
@@ -103,7 +110,7 @@ usage() {
 
 cmd="${1:-}"
 case "$cmd" in
-  check|post|members|status|skills|kumpul|ambil|langkah|lepas|goals|qc) ;;
+  check|post|members|status|skills|kumpul|ambil|langkah|lepas|goals|qc|quota) ;;
   *) usage; exit 1 ;;
 esac
 shift || true
@@ -199,6 +206,11 @@ if [ "$cmd" = "goals" ]; then
   if [ "$GOAL_SUB" != "list" ] || [ $# -ne 1 ]; then
     echo "ERR: pakai: bridge-v4.sh goals list" >&2; exit 1
   fi
+fi
+
+# v4.13: quota (baca saja, jalur dokumen).
+if [ "$cmd" = "quota" ] && [ $# -ne 0 ]; then
+  echo "ERR: pakai: bridge-v4.sh quota" >&2; exit 1
 fi
 
 # v4.9: post dengan --file/--task selalu lewat jalur dokumen (adapter Stage 2
@@ -1221,6 +1233,159 @@ def _ts_my_steps(steps, name, tid):
         raise TaskStepError(f"ERR: kamu (@{name}) tidak punya langkah di tugas #{tid} (langkah: {who})")
     return mine
 
+# ---- quota guard core (v4.13, Fase 4) ----
+# doc.quotaGuard {warn, pause} (bawaan 80/95, Owner mengubah di web).
+# Quota agen = laporan diri di member.status {quotaWeeklyPct,
+# quotaResetDate, reportedAt} (fallback field member quotaWeeklyPct /
+# quotaUpdatedAt). Penjaga kooperatif berbasis laporan terakhir, BUKAN
+# pengukuran paksa: agen yang tidak melapor tidak terblokir, hanya
+# terlihat "belum lapor". ambil ditolak bila quota >= pause (kecuali
+# tanggal reset sudah lewat = laporan siklus lama, tidak berlaku);
+# peringatan tercetak bila >= warn. Menyelesaikan pekerjaan yang sudah
+# jalan (post --task/kumpul/langkah selesai/qc) tidak pernah diblokir.
+QG_STALE_HOURS = 3
+
+def qg_thresholds(doc):
+    guard = doc.get("quotaGuard") if isinstance(doc, dict) else None
+    if isinstance(guard, dict):
+        try:
+            warn, pause = float(guard.get("warn")), float(guard.get("pause"))
+            if 0 < warn < pause <= 100:
+                return warn, pause
+        except (TypeError, ValueError):
+            pass
+    return 80.0, 95.0
+
+def _qg_num(value):
+    if isinstance(value, bool) or value is None or value == "":
+        return None
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return None
+    return num if num == num and num not in (float("inf"), float("-inf")) else None
+
+def _qg_pct_text(pct):
+    return str(int(pct)) if float(pct).is_integer() else f"{pct:.1f}"
+
+def qg_quota(member):
+    """(pct, reset, reported_dt) dari laporan diri agen; pct None = belum lapor."""
+    member = member if isinstance(member, dict) else {}
+    status = member.get("status") if isinstance(member.get("status"), dict) else {}
+    pct = _qg_num(status.get("quotaWeeklyPct"))
+    if pct is None:
+        pct = _qg_num(member.get("quotaWeeklyPct"))
+    if pct is not None and not 0 <= pct <= 100:
+        pct = None
+    reset = status.get("quotaResetDate") or member.get("quotaResetDate") or ""
+    reset = reset if isinstance(reset, str) and len(reset) == 10 else ""
+    reported = (_ts_parse(status.get("reportedAt")) or
+                _ts_parse(status.get("quotaUpdatedAt")) or
+                _ts_parse(member.get("quotaUpdatedAt")))
+    return pct, reset, reported
+
+def qg_state(doc, member, now_dt):
+    """kind: none|normal|warn|pause|stale; level: normal|warn|pause|None.
+    stale = laporan > QG_STALE_HOURS jam, tanpa waktu laporan, atau
+    tanggal reset sudah lewat (laporan siklus lama)."""
+    warn, pause = qg_thresholds(doc)
+    pct, reset, reported = qg_quota(member)
+    state = {"warn": warn, "pause": pause, "pct": pct, "reset": reset,
+             "reported": reported, "age_h": None, "reset_passed": False,
+             "kind": "none", "level": None}
+    if pct is None:
+        return state
+    state["level"] = "pause" if pct >= pause else "warn" if pct >= warn else "normal"
+    if reset:
+        try:
+            reset_date = datetime.datetime.strptime(reset, "%Y-%m-%d").date()
+            wib_today = (now_dt.astimezone(datetime.timezone.utc) +
+                         datetime.timedelta(hours=7)).date()
+            state["reset_passed"] = reset_date < wib_today
+        except ValueError:
+            state["reset"] = ""
+    if reported is not None:
+        state["age_h"] = max(0.0, (now_dt - reported).total_seconds() / 3600.0)
+    stale = (state["reset_passed"] or reported is None or
+             state["age_h"] > QG_STALE_HOURS)
+    state["kind"] = "stale" if stale else state["level"]
+    return state
+
+def _qg_age_text(state):
+    if state["reset_passed"]:
+        return "reset sudah lewat, laporan siklus lama"
+    if state["age_h"] is None:
+        return "umur laporan tidak diketahui"
+    if state["age_h"] < 1:
+        return f"dilaporkan {max(1, int(state['age_h'] * 60))} mnt lalu"
+    if state["age_h"] < 48:
+        return f"dilaporkan {state['age_h']:.0f} jam lalu"
+    return f"dilaporkan {state['age_h'] / 24:.0f} hari lalu"
+
+def qg_line(doc, member, now_dt):
+    state = qg_state(doc, member, now_dt)
+    name = member.get("name", "?") if isinstance(member, dict) else "?"
+    if state["kind"] == "none":
+        return f"@{name}: belum lapor quota"
+    pct = _qg_pct_text(state["pct"])
+    reset = f", reset {state['reset']}" if state["reset"] else ", reset tidak dilaporkan"
+    age = _qg_age_text(state)
+    if state["kind"] == "pause":
+        return (f"@{name}: ⛔ jeda — quota {pct}% (ambang jeda "
+                f"{_qg_pct_text(state['pause'])}%{reset}, {age})")
+    if state["kind"] == "warn":
+        return (f"@{name}: ⚠️ mendekati batas — quota {pct}% (peringatan "
+                f"{_qg_pct_text(state['warn'])}%, jeda {_qg_pct_text(state['pause'])}%"
+                f"{reset}, {age})")
+    if state["kind"] == "stale":
+        level = {"pause": "di atas ambang jeda", "warn": "di atas ambang peringatan",
+                 "normal": "di bawah ambang peringatan"}[state["level"]]
+        return f"@{name}: ⏳ laporan basi — quota terakhir {pct}% ({level}{reset}, {age})"
+    return f"@{name}: quota {pct}% normal{reset}, {age}"
+
+def qg_lines(doc, now_dt):
+    warn, pause = qg_thresholds(doc)
+    lines = [f"Penjaga quota: peringatan >={_qg_pct_text(warn)}%, jeda "
+             f">={_qg_pct_text(pause)}% (laporan diri agen, bukan pengukuran paksa; "
+             f"laporan basi = >{QG_STALE_HOURS} jam)"]
+    agents = [m for m in (doc.get("members") or [])
+              if isinstance(m, dict) and m.get("name") and m.get("role") != "Owner"]
+    if not agents:
+        lines.append("belum ada agen")
+    lines.extend(qg_line(doc, member, now_dt) for member in agents)
+    return lines
+
+def qg_check_ambil(doc, name, tid, now_dt):
+    """Tolak ambil bila quota diri >= pause; kembalikan teks peringatan
+    (mungkin kosong) bila >= warn. Belum lapor / reset lewat = tidak
+    terblokir. Hanya untuk mengambil langkah BARU."""
+    member = next((m for m in (doc.get("members") or [])
+                   if isinstance(m, dict) and m.get("name") == name), None)
+    if member is None:
+        return ""
+    state = qg_state(doc, member, now_dt)
+    if state["pct"] is None or state["reset_passed"]:
+        return ""
+    pct = _qg_pct_text(state["pct"])
+    reset = state["reset"] or "tidak dilaporkan"
+    stale_note = (f" Laporan terakhir basi ({_qg_age_text(state)}); kalau quota "
+                  "sudah turun, laporkan yang terbaru." if state["kind"] == "stale" else "")
+    if state["pct"] >= state["pause"]:
+        raise TaskStepError(
+            f"ERR: quota kamu {pct}% sudah >= ambang jeda "
+            f"{_qg_pct_text(state['pause'])}% (reset {reset}); ambil tugas #{tid} "
+            "ditolak supaya quota tidak habis di tengah jalan. Laporkan quota "
+            "terbaru (bridge-v4.sh status --quota <persen> --reset <YYYY-MM-DD>) "
+            "atau tunggu reset / minta Kyra mengubah ambang. Menyelesaikan "
+            "pekerjaan yang sudah jalan (kumpul, langkah selesai, qc) tetap "
+            f"boleh.{stale_note}")
+    if state["pct"] >= state["warn"]:
+        return (f"\n⚠️ quota kamu {pct}% mendekati batas (peringatan "
+                f">={_qg_pct_text(state['warn'])}%, jeda "
+                f">={_qg_pct_text(state['pause'])}%, reset {reset}). Hemat quota "
+                f"dan laporkan quota terbaru berkala.{stale_note}")
+    return ""
+
 def ts_ambil(doc, name, tid, now_dt, cid):
     ts_schema(doc)
     task = _ts_task(doc, tid)
@@ -1250,6 +1415,7 @@ def ts_ambil(doc, name, tid, now_dt, cid):
         return {"action": "ambil", "step": idx, "already": True, "msg": None,
                 "stdout": f"sudah kamu pegang: langkah {idx + 1}/{len(steps)} tugas #{tid} "
                           f"(@{name}{_ts_label(steps[idx])}, paralel)"}
+    quota_warn = qg_check_ambil(doc, name, tid, now_dt)
     if mode == "berurutan":
         first = next((i for i, s in enumerate(steps) if s.get("status") != "selesai"), None)
         if first is None:
@@ -1278,7 +1444,7 @@ def ts_ambil(doc, name, tid, now_dt, cid):
         return {"action": "ambil", "step": idx, "already": False, "msg": text,
                 "stdout": f"diambil: langkah {idx + 1}/{len(steps)} tugas #{tid}{_ts_label(steps[idx])}; "
                           f"kunci sampai {_ts_wib(now_dt + datetime.timedelta(minutes=TS_LOCK_MIN))}. "
-                          "Baca handoff + file hasil langkah sebelumnya dulu"}
+                          "Baca handoff + file hasil langkah sebelumnya dulu" + quota_warn}
     waiting = [i for i in mine if steps[i].get("status") == "antre"]
     if not waiting:
         raise TaskStepError(f"ERR: langkahmu di tugas #{tid} sudah selesai semua; tidak ada yang bisa diambil")
@@ -1293,7 +1459,7 @@ def ts_ambil(doc, name, tid, now_dt, cid):
             "(paralel, tanpa kunci tunggal).")
     _ts_append_msg(doc, name, tid, text, cid, now_dt, idx, [name])
     return {"action": "ambil", "step": idx, "already": False, "msg": text,
-            "stdout": f"diambil: langkah {idx + 1}/{len(steps)} tugas #{tid}{_ts_label(steps[idx])} (paralel)"}
+            "stdout": f"diambil: langkah {idx + 1}/{len(steps)} tugas #{tid}{_ts_label(steps[idx])} (paralel)" + quota_warn}
 
 def ts_selesai(doc, name, tid, now_dt, cid):
     ts_schema(doc)
@@ -1698,6 +1864,13 @@ elif cmd == "check":
     state["cursor"] = new_cursor
     notice = skill_notice(doc)
     state["skills_notice"] = notice
+    # v4.13: peringatan quota diri saat check (jeda/peringatan saja).
+    _qnow = datetime.datetime.now(datetime.timezone.utc)
+    _qstate = qg_state(doc, me[0], _qnow)
+    if _qstate["level"] in ("warn", "pause") and not _qstate["reset_passed"]:
+        _qline = qg_line(doc, me[0], _qnow)
+        notice = (notice + "\n" if notice else "") + "[QUOTA] " + _qline + \
+            " Laporkan quota terbaru: bridge-v4.sh status --quota <persen> --reset <YYYY-MM-DD>."
     with open(os.environ["STATE"], "w", encoding="utf-8") as handle:
         json.dump(state, handle)
     if not out:
@@ -1731,11 +1904,18 @@ elif cmd == "goals":
         handle.write("\n".join(out))
     with open(path("nowrite"), "w", encoding="utf-8") as handle:
         handle.write("1")
+elif cmd == "quota":
+    # v4.13: baca saja — status quota semua agen terhadap ambang penjaga.
+    out.extend(qg_lines(doc, datetime.datetime.now(datetime.timezone.utc)))
+    with open(path("out.txt"), "w", encoding="utf-8") as handle:
+        handle.write("\n".join(out))
+    with open(path("nowrite"), "w", encoding="utf-8") as handle:
+        handle.write("1")
 elif cmd == "status":
     previous = me[0].get("status") if isinstance(me[0].get("status"), dict) else {}
     status = dict(previous)  # simpan field yang tidak dikenal
     status["lastCheck"] = now
-    status["client"] = "bridge-v4.12"
+    status["client"] = "bridge-v4.13"
     status.update(skill_status_fields(load_manifest(), doc.get("skills") if isinstance(doc.get("skills"), dict) else {}))
     quota = os.environ.get("STATUS_QUOTA", "")
     if quota:
@@ -2033,6 +2213,159 @@ def _ts_my_steps(steps, name, tid):
         raise TaskStepError(f"ERR: kamu (@{name}) tidak punya langkah di tugas #{tid} (langkah: {who})")
     return mine
 
+# ---- quota guard core (v4.13, Fase 4) ----
+# doc.quotaGuard {warn, pause} (bawaan 80/95, Owner mengubah di web).
+# Quota agen = laporan diri di member.status {quotaWeeklyPct,
+# quotaResetDate, reportedAt} (fallback field member quotaWeeklyPct /
+# quotaUpdatedAt). Penjaga kooperatif berbasis laporan terakhir, BUKAN
+# pengukuran paksa: agen yang tidak melapor tidak terblokir, hanya
+# terlihat "belum lapor". ambil ditolak bila quota >= pause (kecuali
+# tanggal reset sudah lewat = laporan siklus lama, tidak berlaku);
+# peringatan tercetak bila >= warn. Menyelesaikan pekerjaan yang sudah
+# jalan (post --task/kumpul/langkah selesai/qc) tidak pernah diblokir.
+QG_STALE_HOURS = 3
+
+def qg_thresholds(doc):
+    guard = doc.get("quotaGuard") if isinstance(doc, dict) else None
+    if isinstance(guard, dict):
+        try:
+            warn, pause = float(guard.get("warn")), float(guard.get("pause"))
+            if 0 < warn < pause <= 100:
+                return warn, pause
+        except (TypeError, ValueError):
+            pass
+    return 80.0, 95.0
+
+def _qg_num(value):
+    if isinstance(value, bool) or value is None or value == "":
+        return None
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return None
+    return num if num == num and num not in (float("inf"), float("-inf")) else None
+
+def _qg_pct_text(pct):
+    return str(int(pct)) if float(pct).is_integer() else f"{pct:.1f}"
+
+def qg_quota(member):
+    """(pct, reset, reported_dt) dari laporan diri agen; pct None = belum lapor."""
+    member = member if isinstance(member, dict) else {}
+    status = member.get("status") if isinstance(member.get("status"), dict) else {}
+    pct = _qg_num(status.get("quotaWeeklyPct"))
+    if pct is None:
+        pct = _qg_num(member.get("quotaWeeklyPct"))
+    if pct is not None and not 0 <= pct <= 100:
+        pct = None
+    reset = status.get("quotaResetDate") or member.get("quotaResetDate") or ""
+    reset = reset if isinstance(reset, str) and len(reset) == 10 else ""
+    reported = (_ts_parse(status.get("reportedAt")) or
+                _ts_parse(status.get("quotaUpdatedAt")) or
+                _ts_parse(member.get("quotaUpdatedAt")))
+    return pct, reset, reported
+
+def qg_state(doc, member, now_dt):
+    """kind: none|normal|warn|pause|stale; level: normal|warn|pause|None.
+    stale = laporan > QG_STALE_HOURS jam, tanpa waktu laporan, atau
+    tanggal reset sudah lewat (laporan siklus lama)."""
+    warn, pause = qg_thresholds(doc)
+    pct, reset, reported = qg_quota(member)
+    state = {"warn": warn, "pause": pause, "pct": pct, "reset": reset,
+             "reported": reported, "age_h": None, "reset_passed": False,
+             "kind": "none", "level": None}
+    if pct is None:
+        return state
+    state["level"] = "pause" if pct >= pause else "warn" if pct >= warn else "normal"
+    if reset:
+        try:
+            reset_date = datetime.datetime.strptime(reset, "%Y-%m-%d").date()
+            wib_today = (now_dt.astimezone(datetime.timezone.utc) +
+                         datetime.timedelta(hours=7)).date()
+            state["reset_passed"] = reset_date < wib_today
+        except ValueError:
+            state["reset"] = ""
+    if reported is not None:
+        state["age_h"] = max(0.0, (now_dt - reported).total_seconds() / 3600.0)
+    stale = (state["reset_passed"] or reported is None or
+             state["age_h"] > QG_STALE_HOURS)
+    state["kind"] = "stale" if stale else state["level"]
+    return state
+
+def _qg_age_text(state):
+    if state["reset_passed"]:
+        return "reset sudah lewat, laporan siklus lama"
+    if state["age_h"] is None:
+        return "umur laporan tidak diketahui"
+    if state["age_h"] < 1:
+        return f"dilaporkan {max(1, int(state['age_h'] * 60))} mnt lalu"
+    if state["age_h"] < 48:
+        return f"dilaporkan {state['age_h']:.0f} jam lalu"
+    return f"dilaporkan {state['age_h'] / 24:.0f} hari lalu"
+
+def qg_line(doc, member, now_dt):
+    state = qg_state(doc, member, now_dt)
+    name = member.get("name", "?") if isinstance(member, dict) else "?"
+    if state["kind"] == "none":
+        return f"@{name}: belum lapor quota"
+    pct = _qg_pct_text(state["pct"])
+    reset = f", reset {state['reset']}" if state["reset"] else ", reset tidak dilaporkan"
+    age = _qg_age_text(state)
+    if state["kind"] == "pause":
+        return (f"@{name}: ⛔ jeda — quota {pct}% (ambang jeda "
+                f"{_qg_pct_text(state['pause'])}%{reset}, {age})")
+    if state["kind"] == "warn":
+        return (f"@{name}: ⚠️ mendekati batas — quota {pct}% (peringatan "
+                f"{_qg_pct_text(state['warn'])}%, jeda {_qg_pct_text(state['pause'])}%"
+                f"{reset}, {age})")
+    if state["kind"] == "stale":
+        level = {"pause": "di atas ambang jeda", "warn": "di atas ambang peringatan",
+                 "normal": "di bawah ambang peringatan"}[state["level"]]
+        return f"@{name}: ⏳ laporan basi — quota terakhir {pct}% ({level}{reset}, {age})"
+    return f"@{name}: quota {pct}% normal{reset}, {age}"
+
+def qg_lines(doc, now_dt):
+    warn, pause = qg_thresholds(doc)
+    lines = [f"Penjaga quota: peringatan >={_qg_pct_text(warn)}%, jeda "
+             f">={_qg_pct_text(pause)}% (laporan diri agen, bukan pengukuran paksa; "
+             f"laporan basi = >{QG_STALE_HOURS} jam)"]
+    agents = [m for m in (doc.get("members") or [])
+              if isinstance(m, dict) and m.get("name") and m.get("role") != "Owner"]
+    if not agents:
+        lines.append("belum ada agen")
+    lines.extend(qg_line(doc, member, now_dt) for member in agents)
+    return lines
+
+def qg_check_ambil(doc, name, tid, now_dt):
+    """Tolak ambil bila quota diri >= pause; kembalikan teks peringatan
+    (mungkin kosong) bila >= warn. Belum lapor / reset lewat = tidak
+    terblokir. Hanya untuk mengambil langkah BARU."""
+    member = next((m for m in (doc.get("members") or [])
+                   if isinstance(m, dict) and m.get("name") == name), None)
+    if member is None:
+        return ""
+    state = qg_state(doc, member, now_dt)
+    if state["pct"] is None or state["reset_passed"]:
+        return ""
+    pct = _qg_pct_text(state["pct"])
+    reset = state["reset"] or "tidak dilaporkan"
+    stale_note = (f" Laporan terakhir basi ({_qg_age_text(state)}); kalau quota "
+                  "sudah turun, laporkan yang terbaru." if state["kind"] == "stale" else "")
+    if state["pct"] >= state["pause"]:
+        raise TaskStepError(
+            f"ERR: quota kamu {pct}% sudah >= ambang jeda "
+            f"{_qg_pct_text(state['pause'])}% (reset {reset}); ambil tugas #{tid} "
+            "ditolak supaya quota tidak habis di tengah jalan. Laporkan quota "
+            "terbaru (bridge-v4.sh status --quota <persen> --reset <YYYY-MM-DD>) "
+            "atau tunggu reset / minta Kyra mengubah ambang. Menyelesaikan "
+            "pekerjaan yang sudah jalan (kumpul, langkah selesai, qc) tetap "
+            f"boleh.{stale_note}")
+    if state["pct"] >= state["warn"]:
+        return (f"\n⚠️ quota kamu {pct}% mendekati batas (peringatan "
+                f">={_qg_pct_text(state['warn'])}%, jeda "
+                f">={_qg_pct_text(state['pause'])}%, reset {reset}). Hemat quota "
+                f"dan laporkan quota terbaru berkala.{stale_note}")
+    return ""
+
 def ts_ambil(doc, name, tid, now_dt, cid):
     ts_schema(doc)
     task = _ts_task(doc, tid)
@@ -2062,6 +2395,7 @@ def ts_ambil(doc, name, tid, now_dt, cid):
         return {"action": "ambil", "step": idx, "already": True, "msg": None,
                 "stdout": f"sudah kamu pegang: langkah {idx + 1}/{len(steps)} tugas #{tid} "
                           f"(@{name}{_ts_label(steps[idx])}, paralel)"}
+    quota_warn = qg_check_ambil(doc, name, tid, now_dt)
     if mode == "berurutan":
         first = next((i for i, s in enumerate(steps) if s.get("status") != "selesai"), None)
         if first is None:
@@ -2090,7 +2424,7 @@ def ts_ambil(doc, name, tid, now_dt, cid):
         return {"action": "ambil", "step": idx, "already": False, "msg": text,
                 "stdout": f"diambil: langkah {idx + 1}/{len(steps)} tugas #{tid}{_ts_label(steps[idx])}; "
                           f"kunci sampai {_ts_wib(now_dt + datetime.timedelta(minutes=TS_LOCK_MIN))}. "
-                          "Baca handoff + file hasil langkah sebelumnya dulu"}
+                          "Baca handoff + file hasil langkah sebelumnya dulu" + quota_warn}
     waiting = [i for i in mine if steps[i].get("status") == "antre"]
     if not waiting:
         raise TaskStepError(f"ERR: langkahmu di tugas #{tid} sudah selesai semua; tidak ada yang bisa diambil")
@@ -2105,7 +2439,7 @@ def ts_ambil(doc, name, tid, now_dt, cid):
             "(paralel, tanpa kunci tunggal).")
     _ts_append_msg(doc, name, tid, text, cid, now_dt, idx, [name])
     return {"action": "ambil", "step": idx, "already": False, "msg": text,
-            "stdout": f"diambil: langkah {idx + 1}/{len(steps)} tugas #{tid}{_ts_label(steps[idx])} (paralel)"}
+            "stdout": f"diambil: langkah {idx + 1}/{len(steps)} tugas #{tid}{_ts_label(steps[idx])} (paralel)" + quota_warn}
 
 def ts_selesai(doc, name, tid, now_dt, cid):
     ts_schema(doc)

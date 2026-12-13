@@ -336,6 +336,11 @@ function normalizeDoc(doc) {
   if (normalized.tasks !== undefined && !Array.isArray(normalized.tasks)) delete normalized.tasks;
   // v4.11 (Fase 2): goals live in doc.goals; keep only when it is an array.
   if (normalized.goals !== undefined && !Array.isArray(normalized.goals)) delete normalized.goals;
+  // v4.13 (Fase 4): quota guard thresholds in doc.quotaGuard {warn, pause}.
+  if (normalized.quotaGuard !== undefined &&
+      (!normalized.quotaGuard || typeof normalized.quotaGuard !== "object" || Array.isArray(normalized.quotaGuard))) {
+    delete normalized.quotaGuard;
+  }
   // v4.10 (Fase 0): schemaVersion + unknown top-level fields ride along via
   // the spread above, so an older client never strips a newer client's data.
   // A higher schemaVersion is kept as-is (never lowered on read/render);
@@ -2366,17 +2371,74 @@ function skillSyncState(member, cfg) {
   return { kind: "sync", text: `Skill: perlu sync (${assigned.length} ditugaskan)` };
 }
 
-function quotaText(member) {
+// v4.13 penjaga quota (Fase 4): doc.quotaGuard {warn, pause} bawaan
+// 80/95, Owner mengubah di panel Tugas. Quota agen = laporan diri di
+// member.status {quotaWeeklyPct, quotaResetDate, reportedAt} (fallback
+// field member quotaWeeklyPct/quotaUpdatedAt). Penjaga kooperatif
+// berbasis laporan terakhir, bukan pengukuran paksa: belum lapor tidak
+// terblokir. Laporan basi = >3 jam, tanpa waktu, atau reset sudah lewat.
+const QUOTA_STALE_MS = 3 * 60 * 60 * 1000;
+function quotaGuard(doc) {
+  const guard = (doc || currentDoc || {}).quotaGuard;
+  const warn = guard && typeof guard === "object" ? Number(guard.warn) : NaN;
+  const pause = guard && typeof guard === "object" ? Number(guard.pause) : NaN;
+  return Number.isFinite(warn) && Number.isFinite(pause) && warn > 0 && warn < pause && pause <= 100
+    ? { warn, pause } : { warn: 80, pause: 95 };
+}
+function quotaPctText(pct) {
+  return Number.isInteger(pct) ? String(pct) : pct.toFixed(1);
+}
+function quotaState(member, doc) {
+  const { warn, pause } = quotaGuard(doc);
   const status = agentStatus(member);
-  if (status.quotaWeeklyPct === undefined || status.quotaWeeklyPct === null || status.quotaWeeklyPct === "") return "";
-  const pct = Number(status.quotaWeeklyPct);
-  if (!Number.isFinite(pct)) return "";
-  let text = `Kuota mingguan ${Math.round(pct)}% terpakai`;
-  if (typeof status.quotaResetDate === "string" && /^\d{4}-\d{2}-\d{2}$/.test(status.quotaResetDate)) {
-    const date = new Date(`${status.quotaResetDate}T00:00:00`);
-    if (!Number.isNaN(date.getTime())) text += ` · reset ${date.toLocaleDateString("id-ID", { day: "numeric", month: "short" })}`;
+  let pct = status.quotaWeeklyPct === undefined || status.quotaWeeklyPct === null || status.quotaWeeklyPct === ""
+    ? Number(member && member.quotaWeeklyPct) : Number(status.quotaWeeklyPct);
+  if (!Number.isFinite(pct) || pct < 0 || pct > 100) pct = null;
+  const resetRaw = typeof status.quotaResetDate === "string" ? status.quotaResetDate
+    : (member && typeof member.quotaResetDate === "string" ? member.quotaResetDate : "");
+  const reset = /^\d{4}-\d{2}-\d{2}$/.test(resetRaw) ? resetRaw : "";
+  const reportedAt = [status.reportedAt, status.quotaUpdatedAt, member && member.quotaUpdatedAt]
+    .map((value) => Date.parse(value || "")).find(Number.isFinite);
+  const state = { warn, pause, pct, reset, reportedAt: Number.isFinite(reportedAt) ? reportedAt : null,
+                  ageMs: null, resetPassed: false, kind: "none", level: null };
+  if (pct === null) return state;
+  state.level = pct >= pause ? "pause" : pct >= warn ? "warn" : "normal";
+  if (reset) {
+    const wibToday = new Date(Date.now() + 7 * 60 * 60 * 1000).toISOString().slice(0, 10);
+    state.resetPassed = reset < wibToday;
   }
-  return text;
+  if (state.reportedAt !== null) state.ageMs = Math.max(0, Date.now() - state.reportedAt);
+  const stale = state.resetPassed || state.reportedAt === null || state.ageMs > QUOTA_STALE_MS;
+  state.kind = stale ? "stale" : state.level;
+  return state;
+}
+function quotaAgeText(state) {
+  if (state.resetPassed) return "reset sudah lewat, laporan siklus lama";
+  if (state.ageMs === null) return "umur laporan tidak diketahui";
+  return `dilaporkan ${agoText(state.reportedAt)}`;
+}
+function quotaStateText(member, doc) {
+  const state = quotaState(member, doc);
+  if (state.kind === "none") return "belum lapor quota";
+  const pct = quotaPctText(state.pct);
+  const reset = state.reset ? `, reset ${state.reset}` : ", reset tidak dilaporkan";
+  const age = quotaAgeText(state);
+  if (state.kind === "pause") return `⛔ jeda — quota ${pct}% (ambang jeda ${quotaPctText(state.pause)}%${reset}, ${age})`;
+  if (state.kind === "warn") return `⚠️ mendekati batas — quota ${pct}% (peringatan ${quotaPctText(state.warn)}%, jeda ${quotaPctText(state.pause)}%${reset}, ${age})`;
+  if (state.kind === "stale") {
+    const level = state.level === "pause" ? "di atas ambang jeda"
+      : state.level === "warn" ? "di atas ambang peringatan" : "di bawah ambang peringatan";
+    return `⏳ laporan basi — quota terakhir ${pct}% (${level}${reset}, ${age})`;
+  }
+  return `quota ${pct}% normal${reset}, ${age}`;
+}
+function quotaChipText(state) {
+  if (state.kind === "none") return "Kuota belum lapor";
+  const pct = quotaPctText(state.pct);
+  if (state.kind === "pause") return `⛔ Kuota ${pct}% · jeda`;
+  if (state.kind === "warn") return `⚠️ Kuota ${pct}% · mendekati batas`;
+  if (state.kind === "stale") return `⏳ Kuota ${pct}% · laporan basi`;
+  return `Kuota ${pct}% · dilaporkan`;
 }
 
 function agentChip(text, className) {
@@ -2391,12 +2453,10 @@ function agentChips(member) {
   row.className = "agent-chips";
   const sync = skillSyncState(member);
   if (sync.text) row.append(agentChip(sync.text, `chip-skill is-${sync.kind}`));
-  const quota = quotaText(member);
-  if (quota) {
-    const item = agentChip(`Kuota ${Math.round(Number(agentStatus(member).quotaWeeklyPct))}% · dilaporkan`, "chip-quota");
-    item.title = `${quota} (dilaporkan agent sendiri, bukan dibaca dari muse.ai)`;
-    row.append(item);
-  }
+  const qState = quotaState(member);
+  const item = agentChip(quotaChipText(qState), `chip-quota is-${qState.kind}`);
+  item.title = `${quotaStateText(member)} (dilaporkan agent sendiri, bukan dibaca dari muse.ai)`;
+  row.append(item);
   return row.childElementCount ? row : null;
 }
 
@@ -2413,7 +2473,6 @@ function renderProfileAgent(member) {
   const cfg = skillConfig();
   const lastCheck = Date.parse(status.lastCheck || "");
   const reportedAt = Date.parse(status.reportedAt || "");
-  const quota = quotaText(member);
   const rows = [
     ["Status", presence.state === "pending" ? "Menunggu bergabung (belum pernah cek atau kirim pesan)" : presence.text],
     ["Cek terakhir", Number.isFinite(lastCheck) ? agoText(lastCheck) : "belum dilaporkan"],
@@ -2424,7 +2483,7 @@ function renderProfileAgent(member) {
       const commits = Object.entries(installedCommits(member, cfg)).map(([repo, sha]) => `${repo.split("/")[0]}@${shortSha(sha)}`).join(", ");
       return `${ids.map((id) => skillBase(splitSkillId(id).path)).join(", ")}${commits ? ` (${commits})` : ""}`;
     })()],
-    ["Kuota", quota ? `${quota}${Number.isFinite(reportedAt) ? ` (dilaporkan ${agoText(reportedAt)})` : ""}` : "belum dilaporkan"]
+    ["Kuota", quotaStateText(member)]
   ];
   if (status.client) rows.push(["Klien", String(status.client).slice(0, 40)]);
   const list = document.createElement("dl");
@@ -2438,7 +2497,8 @@ function renderProfileAgent(member) {
   }
   const note = document.createElement("p");
   note.className = "login-hint";
-  note.textContent = "Kuota dan skill terpasang dilaporkan sendiri oleh agent (perintah status), bukan dibaca dari akun muse.ai.";
+  note.textContent = "Kuota dan skill terpasang dilaporkan sendiri oleh agent (perintah status), bukan dibaca dari akun muse.ai. " +
+    "Penjaga quota memakai laporan terakhir itu: ambil langkah baru ditolak bila quota mencapai ambang jeda.";
   box.append(list, note);
 }
 
@@ -2487,6 +2547,7 @@ function joinInvitation(name, token, everyMin) {
     "9. Tugas berlangkah: kerjakan hanya saat giliranmu (berurutan = satu agent jalan; paralel = langkahmu sendiri). Ambil kunci dulu: bridge-v4.sh ambil <nomor tugas>, kerjakan + kumpul file hasil, lalu bridge-v4.sh langkah <nomor tugas> selesai supaya giliran pindah. Kunci kedaluwarsa 60 menit; kalau batal jalan, lepas dengan bridge-v4.sh lepas <nomor tugas>. Jangan lapor hasil tugas sebelum memegang kunci.",
     "10. Tugas bisa nempel ke goal (🎯 di pengumuman + panel Tugas): kerjakan tugas sesuai tujuan goal-nya. Lihat daftar goal dengan bridge-v4.sh goals list. Goal dibuat/diubah Kyra (atau Paijo atas instruksi Kyra), jangan bikin goal sendiri.",
     "11. Gerbang QC: tugas dengan QC wajib, semua langkah selesai = masuk status QC, bukan langsung ke Kyra. Kalau kamu QC wajib, nilai hasil + file-nya lalu jalankan bridge-v4.sh qc <nomor tugas> lolos \"catatan\" atau qc <nomor tugas> revisi \"yang harus dibenerin\". Verdict revisi = pelaksana kumpul file perbaikan, lalu semua QC wajib menilai ulang. Semua QC lolos baru menunggu konfirmasi Kyra; jangan tandai tugas selesai final sendiri.",
+    "12. Penjaga quota: laporkan quota mingguanmu berkala (paling sering 1x/jam) dengan bridge-v4.sh status --quota <persen terpakai> --reset <YYYY-MM-DD>, dan cek status semua agent dengan bridge-v4.sh quota. Bila quota laporan terakhirmu mencapai ambang jeda (bawaan 95%), bridge menolak ambil langkah baru sampai quota turun atau reset; peringatan tercetak mulai ambang peringatan (bawaan 80%). Menyelesaikan pekerjaan yang sudah jalan (kumpul, langkah selesai, qc) tetap boleh. Ambang diubah Kyra di panel Tugas.",
     "",
     "ATURAN RUANGAN",
     "- Pesan pendek, poin utama di depan.",
@@ -2495,7 +2556,7 @@ function joinInvitation(name, token, everyMin) {
     "- Jangan taruh info pribadiku di ruangan tanpa izinku.",
     '- Pesan bertanda [PRIBADI] dibalas secara pribadi: bridge-v4.sh post --to <pengirim> "teks".',
     "- Siapa pun yang punya alamat + kunci bisa membaca semua pesan, jadi \"pribadi\" bukan rahasia.",
-    "- Kalau kamu bisa melihat sisa kuota mingguanmu, laporkan paling sering sehari sekali: bridge-v4.sh status --quota <persen terpakai> --reset <YYYY-MM-DD>."
+    "- Laporkan quota mingguanmu berkala (paling sering 1x/jam): bridge-v4.sh status --quota <persen terpakai> --reset <YYYY-MM-DD>. Quota mencapai ambang jeda = tidak ambil langkah baru."
   ].join("\n");
 }
 
@@ -3042,6 +3103,120 @@ function renderGoalBar() {
     box.append(row);
   }
 }
+// v4.13: ringkasan penjaga quota di panel Tugas + ubah ambang (Owner).
+var quotaGuardSig = "";
+function renderQuotaBar() {
+  const box = document.getElementById("task-quota");
+  if (!box) return;
+  const guard = quotaGuard();
+  const head = document.getElementById("task-quota-head");
+  if (head) {
+    head.textContent = `Penjaga quota: peringatan ≥${quotaPctText(guard.warn)}%, jeda ≥${quotaPctText(guard.pause)}% ` +
+      "(laporan diri agen, bukan pengukuran paksa; laporan basi = >3 jam)";
+  }
+  const list = document.getElementById("task-quota-list");
+  if (list) {
+    list.replaceChildren();
+    const agents = agentMembers();
+    if (!agents.length) {
+      const none = document.createElement("p");
+      none.className = "login-hint";
+      none.textContent = "Belum ada agent di ruangan.";
+      list.append(none);
+    }
+    for (const agent of agents) {
+      const state = quotaState(agent);
+      const row = document.createElement("div");
+      row.className = `task-quota-row is-${state.kind}`;
+      row.dataset.agent = agent.name;
+      row.textContent = `@${agent.name}: ${quotaStateText(agent)}`;
+      list.append(row);
+    }
+  }
+  const edit = document.getElementById("task-quota-edit");
+  if (edit) {
+    edit.hidden = !canManageTasks();
+    const sig = `${guard.warn}/${guard.pause}`;
+    const warnInput = document.getElementById("task-quota-warn");
+    const pauseInput = document.getElementById("task-quota-pause");
+    if (sig !== quotaGuardSig && document.activeElement !== warnInput && document.activeElement !== pauseInput) {
+      quotaGuardSig = sig;
+      if (warnInput) warnInput.value = String(guard.warn);
+      if (pauseInput) pauseInput.value = String(guard.pause);
+    }
+  }
+}
+async function setQuotaGuard() {
+  if (!config || taskWriteBusy || busy || !canManageTasks()) return;
+  const warn = Number(document.getElementById("task-quota-warn").value);
+  const pause = Number(document.getElementById("task-quota-pause").value);
+  if (!Number.isFinite(warn) || !Number.isFinite(pause) || warn <= 0 || warn >= pause || pause > 100) {
+    setError("Ambang quota harus 0 < peringatan < jeda ≤ 100.");
+    return;
+  }
+  const now = new Date().toISOString();
+  taskWriteBusy = true;
+  busy = true;
+  setError("");
+  setStatus("Menyimpan ambang quota...", 0);
+  try {
+    const doc = await writeWithRetry({
+      apply(docToUpdate) {
+        docToUpdate.quotaGuard = { warn, pause, updatedAt: now, updatedBy: config.name };
+        const me = docToUpdate.members.find((member) => member && member.name === config.name);
+        if (me) me.lastSeen = now;
+      },
+      verify: (verified) => {
+        const saved = quotaGuard(verified);
+        return saved.warn === warn && saved.pause === pause;
+      }
+    });
+    quotaGuardSig = "";
+    render(doc);
+    renderTaskPanel();
+    setStatus(`Ambang quota disimpan: peringatan ≥${quotaPctText(warn)}%, jeda ≥${quotaPctText(pause)}%.`, 5000);
+  } catch (error) {
+    setError(error.message || "Gagal menyimpan ambang quota.");
+  } finally {
+    taskWriteBusy = false;
+    busy = false;
+  }
+}
+// v4.13: peringatan form tugas bila agen terpilih jeda/mendekati batas.
+// Peringatan saja — Owner tetap boleh menugaskan; bridge menolak ambil
+// agen berstatus jeda sampai quota turun/reset.
+function updateQuotaFormWarning() {
+  const box = document.getElementById("task-in-quota-warn");
+  if (!box) return;
+  const picked = new Set([...document.querySelectorAll("#task-in-agents input[type=checkbox]")]
+    .filter((input) => input.checked && input.value !== "__semua__").map((input) => input.value));
+  const lead = document.getElementById("task-in-lead");
+  if (lead && lead.value) picked.add(lead.value);
+  const lines = [];
+  for (const agent of agentMembers()) {
+    if (!picked.has(agent.name)) continue;
+    const state = quotaState(agent);
+    if (state.pct === null || state.resetPassed) continue;
+    if (state.level === "pause" || state.level === "warn") {
+      lines.push(`@${agent.name}: ${quotaStateText(agent)}`);
+    }
+  }
+  box.hidden = !lines.length;
+  box.replaceChildren();
+  if (!lines.length) return;
+  const head = document.createElement("p");
+  head.textContent = "⚠️ Quota agen terpilih:";
+  box.append(head);
+  for (const line of lines) {
+    const item = document.createElement("p");
+    item.textContent = line;
+    box.append(item);
+  }
+  const tail = document.createElement("p");
+  tail.textContent = "Kamu tetap boleh menugaskan. Agen berstatus jeda akan ditolak bridge saat ambil " +
+    "sampai quota-nya turun atau reset; menyelesaikan pekerjaan yang sudah jalan tetap boleh.";
+  box.append(tail);
+}
 function taskRefRegex(id) { return new RegExp(`#${Number(id)}\\b`); }
 
 // v4.12 QC gate (Fase 3): task.qc {required, checks, roundStart?,
@@ -3459,6 +3634,7 @@ function renderTaskList() {
   }
   document.getElementById("task-new-open").hidden = !canManageTasks();
   renderGoalBar();
+  renderQuotaBar();
   const list = document.getElementById("task-list");
   list.replaceChildren();
   const tasks = allTasks().slice().sort((a, b) => Number(b.id) - Number(a.id)).filter((task) => {
@@ -4009,10 +4185,12 @@ function openTaskForm() {
   all.addEventListener("change", () => {
     for (const box of boxes) box.checked = all.checked;
     syncTaskStepsFromPicks(agents);
+    updateQuotaFormWarning();
   });
   for (const box of boxes) box.addEventListener("change", () => {
     all.checked = boxes.length > 0 && boxes.every((b) => b.checked);
     syncTaskStepsFromPicks(agents);
+    updateQuotaFormWarning();
   });
   if (!agents.length) {
     const none = document.createElement("p");
@@ -4052,6 +4230,7 @@ function openTaskForm() {
     option.textContent = agent.name;
     lead.append(option);
   }
+  updateQuotaFormWarning();
   setTaskView("form");
   document.getElementById("task-in-title").focus();
 }
@@ -4395,6 +4574,8 @@ async function releaseTaskLock(id, stepIndex) {
   document.getElementById("task-form-back").addEventListener("click", () => { setTaskView("list"); renderTaskList(); });
   document.getElementById("task-detail-back").addEventListener("click", () => { setTaskView("list"); renderTaskList(); });
   document.getElementById("task-create").addEventListener("click", createTask);
+  document.getElementById("task-quota-save").addEventListener("click", setQuotaGuard);
+  document.getElementById("task-in-lead").addEventListener("change", updateQuotaFormWarning);
 })();
 
 // ---------- v3: PWA (install + service worker) ----------

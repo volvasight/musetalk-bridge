@@ -984,3 +984,23 @@ select.login-input option { background: var(--surface-2); color: var(--text); }
 .task-qc-body { overflow-wrap: anywhere; }
 .task-qc-hint, .task-qc-blocked, .task-qc-form-hint { margin-top: 6px; }
 .task-status-actions button:disabled { opacity: .45; cursor: not-allowed; }
+
+/* v4.13 penjaga quota (Fase 4) */
+.agent-chip.chip-quota.is-warn { color: #e0a100; }
+.agent-chip.chip-quota.is-pause { color: var(--error); font-weight: 700; }
+.agent-chip.chip-quota.is-stale { color: var(--text-3); }
+.agent-chip.chip-quota.is-none { color: var(--text-3); }
+.task-quota { border: 1px solid var(--outline); border-radius: 12px; padding: 8px 10px;
+  margin: 0 0 12px; background: var(--surface-2, rgba(127,127,127,.08)); font-size: 12.5px; }
+.task-quota-head { font-weight: 700; margin-bottom: 6px; overflow-wrap: anywhere; }
+.task-quota-list { display: flex; flex-direction: column; gap: 3px; }
+.task-quota-row { overflow-wrap: anywhere; }
+.task-quota-row.is-warn { color: #e0a100; font-weight: 600; }
+.task-quota-row.is-pause { color: var(--error); font-weight: 700; }
+.task-quota-row.is-stale, .task-quota-row.is-none { color: var(--text-3); }
+.task-quota-edit { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 8px; }
+.task-quota-edit[hidden] { display: none; }
+.task-quota-input { width: 76px; }
+.task-quota-warn { border: 1px solid #e0a100; border-radius: 12px; padding: 8px 10px;
+  margin: 0 0 12px; font-size: 12.5px; overflow-wrap: anywhere; }
+.task-quota-warn p { margin: 2px 0; }
