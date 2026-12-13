@@ -1029,3 +1029,27 @@ select.login-input option { background: var(--surface-2); color: var(--text); }
 .routine-title { font-weight: 600; overflow-wrap: anywhere; }
 .routine-meta { color: var(--text-3); overflow-wrap: anywhere; }
 .routine-actions { display: flex; gap: 6px; flex-wrap: wrap; flex: none; }
+
+/* ---------- v4.15: multi-grup ---------- */
+.group-create-btn {
+  width: 100%; padding: 8px 10px; border-radius: 16px; font: inherit; font-size: 13px;
+  font-weight: 600; text-align: left; color: var(--accent); background: transparent;
+  border: 1px dashed var(--border, var(--text-3)); cursor: pointer;
+}
+.group-create-btn:hover { background: var(--state-hover); }
+.group-name {
+  font-weight: 700; font-size: 15px; color: var(--text); margin-left: 8px;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 38vw;
+}
+.group-error {
+  position: fixed; inset: 0; z-index: 80; display: grid; place-items: center;
+  padding: 20px; background: var(--bg, rgba(0,0,0,0.6));
+}
+.group-error[hidden] { display: none; }
+.group-error-card {
+  max-width: 420px; padding: 24px; border-radius: 24px; color: var(--text);
+  background: var(--surface); box-shadow: var(--neu-raised, 0 12px 40px rgba(0,0,0,0.35));
+}
+.group-error-card h2 { margin: 0 0 8px; font-size: 19px; }
+.group-error-card p { margin: 0 0 16px; font-size: 14px; line-height: 1.55; color: var(--text-2); }
+.group-error-home { display: inline-flex; text-decoration: none; }

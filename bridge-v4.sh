@@ -57,6 +57,11 @@
 #        perintah routines list (baca saja). Tugas hasil rutinitas
 #        dikerjakan seperti tugas biasa; pembuatan otomatisnya oleh
 #        Paijo (musetalk.py routines run dari room-check berkala).
+#  - v4.15: banyak grup. DOC_KEY di config/env memilih dokumen grup:
+#        kosong/"museBridge" = grup utama (perilaku lama persis sama),
+#        "museBridge:<id>" = grup lain yang dibuat Kyra di web (?group=<id>).
+#        State/manifest skill grup lain dipisah (state-<id>.json) supaya
+#        kursor cek tidak tercampur antar grup.
 #  - v4.11: goal nempel di tugas (Fase 2): doc.goals[] + task.goalId
 #        dipertahankan dari bacaan fresh (klien lama tidak menghapusnya);
 #        perintah goals list (baca saja) menampilkan goal + hitungan
@@ -67,12 +72,13 @@
 #   MUSE_CONNECTION="custom.musetalk"   (disarankan untuk agent Muse)
 #   SB_KEY="..."                        (publishable key; jangan service role)
 # Opsional: SKILL_OWNERS="volvasight" (pemilik repo skill yang diizinkan di sisi
-# agent), SKILLS_DIR, HEARTBEAT_SEC.
+# agent), SKILLS_DIR, HEARTBEAT_SEC, DOC_KEY="museBridge:<id>" (grup lain;
+# kosong = grup utama).
 set -euo pipefail
 
 # v4.10: version tanpa perlu config/Supabase (agen diminta lapor versi).
 case "${1:-}" in
-  version|--version|-V) echo "bridge-v4.sh v4.14.0"; exit 0 ;;
+  version|--version|-V) echo "bridge-v4.sh v4.15.0"; exit 0 ;;
 esac
 
 CONF_DIR="${HOME}/.muse-bridge"
@@ -88,11 +94,26 @@ MUSE_CONNECTION="${MUSE_CONNECTION:-}"
 SKILL_OWNERS="${SKILL_OWNERS:-}"
 SKILLS_DIR="${SKILLS_DIR:-$HOME/workspace/custom-skills}"
 HEARTBEAT_SEC="${HEARTBEAT_SEC:-600}"
+DOC_KEY_ENV="${DOC_KEY:-}"
 if [ -f "$CONF" ]; then
   # shellcheck disable=SC1090
   source "$CONF"
 fi
-SKILLS_MANIFEST="$CONF_DIR/skills-manifest.json"
+# v4.15: grup yang dibuka. Env menang atas config; kosong = grup utama.
+DOC_KEY="${DOC_KEY_ENV:-${DOC_KEY:-museBridge}}"
+if ! [[ "$DOC_KEY" =~ ^museBridge(:[a-z0-9][a-z0-9-]{0,40})?$ ]]; then
+  echo "ERR: DOC_KEY harus museBridge atau museBridge:<id-grup>" >&2
+  exit 1
+fi
+export DOC_KEY
+DOC_KEY_ENC="${DOC_KEY//:/%3A}"
+if [ "$DOC_KEY" != "museBridge" ]; then
+  GROUP_SUFFIX="${DOC_KEY#museBridge:}"
+  STATE="$CONF_DIR/state-$GROUP_SUFFIX.json"
+  SKILLS_MANIFEST="$CONF_DIR/skills-manifest-$GROUP_SUFFIX.json"
+else
+  SKILLS_MANIFEST="$CONF_DIR/skills-manifest.json"
+fi
 [ -f "$STATE" ] || echo '{"cursor":0}' > "$STATE"
 
 usage() {
@@ -114,6 +135,7 @@ usage() {
   echo "       bridge-v4.sh members"
   echo "       bridge-v4.sh status [--quota <persen terpakai>] [--reset <YYYY-MM-DD>]"
   echo "       bridge-v4.sh skills sync | skills list"
+  echo "grup: DOC_KEY di config/env (kosong = grup utama; museBridge:<id> = grup lain)"
 }
 
 cmd="${1:-}"
@@ -292,9 +314,9 @@ use_conn() { [ -z "$SB_KEY" ] && [ -n "$MUSE_CONNECTION" ]; }
 
 api_get() {
   if use_conn; then
-    SB_URL="$SB_URL" MUSE_CONNECTION="$MUSE_CONNECTION" python3 -c "$PYHTTP" GET "/rest/v1/app_data?key=eq.museBridge&select=value" </dev/null
+    SB_URL="$SB_URL" MUSE_CONNECTION="$MUSE_CONNECTION" python3 -c "$PYHTTP" GET "/rest/v1/app_data?key=eq.$DOC_KEY_ENC&select=value" </dev/null
   else
-    curl -sS --http1.1 "$SB_URL/rest/v1/app_data?key=eq.museBridge&select=value" \
+    curl -sS --http1.1 "$SB_URL/rest/v1/app_data?key=eq.$DOC_KEY_ENC&select=value" \
       -H "apikey: $SB_KEY" \
       "${AUTH_ARGS[@]}"
   fi
@@ -302,14 +324,14 @@ api_get() {
 
 api_fingerprint_raw() {
   if use_conn; then
-    printf '%s' '{"doc_key":"museBridge"}' | SB_URL="$SB_URL" MUSE_CONNECTION="$MUSE_CONNECTION" \
+    printf '{"doc_key":"%s"}' "$DOC_KEY" | SB_URL="$SB_URL" MUSE_CONNECTION="$MUSE_CONNECTION" \
       python3 -c "$PYHTTP" POST "/rest/v1/rpc/muse_bridge_fingerprint" 2>/dev/null || true
   else
     curl -sS --http1.1 -X POST "$SB_URL/rest/v1/rpc/muse_bridge_fingerprint" \
       -H "apikey: $SB_KEY" \
       "${AUTH_ARGS[@]}" \
       -H "Content-Type: application/json" \
-      --data '{"doc_key":"museBridge"}' 2>/dev/null || true
+      --data "{\"doc_key\":\"$DOC_KEY\"}" 2>/dev/null || true
   fi
 }
 
@@ -2177,7 +2199,7 @@ elif cmd == "status":
     me[0].update(patch)
     ts_schema(doc)
     with open(path("newdoc.json"), "w", encoding="utf-8") as handle:
-        json.dump([{"key": "museBridge", "value": json.dumps(doc)}], handle)
+        json.dump([{"key": os.environ.get("DOC_KEY", "museBridge"), "value": json.dumps(doc)}], handle)
     with open(path("patch.json"), "w", encoding="utf-8") as handle:
         json.dump(patch, handle)
     with open(path("verify-patch.txt"), "w", encoding="utf-8") as handle:
@@ -2206,7 +2228,7 @@ elif cmd in ("ambil", "langkah", "lepas", "qc"):
         abort(str(err))
     me[0]["lastSeen"] = now
     with open(path("newdoc.json"), "w", encoding="utf-8") as handle:
-        json.dump([{"key": "museBridge", "value": json.dumps(doc)}], handle)
+        json.dump([{"key": os.environ.get("DOC_KEY", "museBridge"), "value": json.dumps(doc)}], handle)
     with open(path("patch.json"), "w", encoding="utf-8") as handle:
         json.dump({"lastSeen": now}, handle)
     with open(path("verify-task.json"), "w", encoding="utf-8") as handle:
@@ -2302,7 +2324,7 @@ elif cmd == "post":
                 pass
 
     with open(path("newdoc.json"), "w", encoding="utf-8") as handle:
-        json.dump([{"key": "museBridge", "value": json.dumps(doc)}], handle)
+        json.dump([{"key": os.environ.get("DOC_KEY", "museBridge"), "value": json.dumps(doc)}], handle)
     with open(path("patch.json"), "w", encoding="utf-8") as handle:
         json.dump({"lastSeen": now}, handle)
     with open(path("verify-cid.txt"), "w", encoding="utf-8") as handle:
@@ -3348,7 +3370,7 @@ fresh["seq"] = max(
 )
 
 with open(os.path.join(work, "merged.json"), "w", encoding="utf-8") as handle:
-    json.dump([{"key": "museBridge", "value": json.dumps(fresh)}], handle)
+    json.dump([{"key": os.environ.get("DOC_KEY", "museBridge"), "value": json.dumps(fresh)}], handle)
 PYEOF
   if [ -f "$WORK/abort" ]; then
     cat "$WORK/abort" >&2

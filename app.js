@@ -1,7 +1,15 @@
 "use strict";
 
 const STORAGE_KEY = "musetalk-bridge-config";
-const DOC_KEY = "museBridge";
+// v4.15 multi-grup: grup utama tetap dokumen "museBridge" (agen/link lama
+// tidak berubah); grup lain dokumen "museBridge:<id>", dibuka via ?group=<id>.
+// Daftar grup ada di dokumen registry "museBridgeGroups".
+let DOC_KEY = "museBridge";
+const REGISTRY_KEY = "museBridgeGroups";
+let GROUP_ID = "";
+let groupRegistry = [];
+let groupVerified = false;
+let groupUnknown = false;
 const MAX_ATTEMPTS = 5;
 
 const setupSection = document.getElementById("setup");
@@ -66,6 +74,15 @@ let config = loadConfig();
 const PAGE_PARAMS = new URLSearchParams(window.location.search);
 const IN_APP = PAGE_PARAMS.get("app") === "1";
 const TASKS_ONLY = PAGE_PARAMS.get("view") === "tugas" || window.location.hash === "#tugas";
+const GROUP_PARAM = PAGE_PARAMS.get("group") || "";
+if (GROUP_PARAM) {
+  if (/^[a-z0-9][a-z0-9-]{0,40}$/.test(GROUP_PARAM)) {
+    GROUP_ID = GROUP_PARAM;
+    DOC_KEY = `museBridge:${GROUP_ID}`;
+  } else {
+    groupUnknown = true;
+  }
+}
 if (IN_APP) document.documentElement.classList.add("in-app");
 if (TASKS_ONLY) document.documentElement.classList.add("tasks-only");
 let refreshTimer = null;
@@ -271,7 +288,7 @@ async function fetchDoc() {
   let response;
   try {
     response = await fetch(
-      `${config.url}/rest/v1/app_data?key=eq.${DOC_KEY}&select=value`,
+      `${config.url}/rest/v1/app_data?key=eq.${encodeURIComponent(DOC_KEY)}&select=value`,
       { headers: headers(), cache: "no-store" }
     );
   } catch (_) {
@@ -307,6 +324,160 @@ async function postDoc(doc) {
   if (!response.ok) throw new Error(await readError(response));
   cachedDocJson = JSON.stringify(doc);
   cachedDocHash = null;
+}
+
+async function fetchDocByKey(key) {
+  let response;
+  try {
+    response = await fetch(
+      `${config.url}/rest/v1/app_data?key=eq.${encodeURIComponent(key)}&select=value`,
+      { headers: headers(), cache: "no-store" }
+    );
+  } catch (_) {
+    throw new Error("Server Supabase tidak terjangkau. Periksa alamat proyek dan koneksi internet.");
+  }
+  if (!response.ok) throw new Error(await readError(response));
+  const rows = await response.json();
+  if (!Array.isArray(rows) || rows.length === 0) return null;
+  try { return JSON.parse(rows[0].value); } catch (_) { return null; }
+}
+
+async function postDocByKey(key, doc) {
+  let response;
+  try {
+    response = await fetch(`${config.url}/rest/v1/app_data`, {
+      method: "POST",
+      headers: { ...headers(), Prefer: "resolution=merge-duplicates,return=minimal" },
+      body: JSON.stringify([{ key, value: JSON.stringify(doc) }])
+    });
+  } catch (_) {
+    throw new Error("Server Supabase tidak terjangkau saat menyimpan. Periksa koneksi internet.");
+  }
+  if (!response.ok) throw new Error(await readError(response));
+}
+
+function normalizeRegistry(raw) {
+  const list = raw && Array.isArray(raw.groups) ? raw.groups : [];
+  const groups = [];
+  const seen = new Set();
+  for (const g of list) {
+    if (!g || typeof g.id !== "string" || seen.has(g.id)) continue;
+    if (g.id !== "" && !/^[a-z0-9][a-z0-9-]{0,40}$/.test(g.id)) continue;
+    seen.add(g.id);
+    groups.push({
+      id: g.id,
+      name: typeof g.name === "string" && g.name.trim() ? g.name.trim().slice(0, 60) : (g.id || "Muse Talk"),
+      docKey: g.id ? `museBridge:${g.id}` : "museBridge",
+      createdAt: typeof g.createdAt === "string" ? g.createdAt : ""
+    });
+  }
+  if (!seen.has("")) groups.unshift({ id: "", name: currentRoomName || "Muse Talk", docKey: "museBridge", createdAt: "" });
+  groups.sort((a, b) => (a.id === "" ? -1 : b.id === "" ? 1 : 0));
+  return groups;
+}
+
+async function fetchRegistry() {
+  groupRegistry = normalizeRegistry(await fetchDocByKey(REGISTRY_KEY));
+  return groupRegistry;
+}
+
+// Registry ditulis baca-gabung-tulis-verifikasi (union per id, bacaan fresh
+// menang) supaya grup yang dibuat bersamaan tidak saling menimpa.
+async function addToRegistry(entry) {
+  for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt += 1) {
+    const fresh = normalizeRegistry(await fetchDocByKey(REGISTRY_KEY));
+    const merged = fresh.filter((g) => g.id !== entry.id).concat([entry]);
+    merged.sort((a, b) => (a.id === "" ? -1 : b.id === "" ? 1 : 0));
+    await postDocByKey(REGISTRY_KEY, { groups: merged });
+    const verified = normalizeRegistry(await fetchDocByKey(REGISTRY_KEY));
+    if (verified.some((g) => g.id === entry.id)) { groupRegistry = verified; return verified; }
+  }
+  throw new Error("Daftar grup tertimpa beberapa kali. Coba buat grup lagi sebentar lagi.");
+}
+
+// Grup non-utama hanya dibuka kalau terdaftar di registry; id tak dikenal
+// tidak pernah dibuat otomatis (bisa jadi salah ketik link).
+async function ensureGroupKnown() {
+  if (!GROUP_ID && !groupUnknown) return true;
+  if (groupVerified) return true;
+  if (groupUnknown) { showGroupError(); return false; }
+  await fetchRegistry();
+  if (groupRegistry.some((g) => g.id === GROUP_ID)) {
+    groupVerified = true;
+    return true;
+  }
+  showGroupError();
+  return false;
+}
+
+function groupUrl(id) {
+  const url = new URL(window.location.href);
+  if (id) url.searchParams.set("group", id); else url.searchParams.delete("group");
+  url.hash = "";
+  return url.toString();
+}
+
+function showGroupError() {
+  const box = document.getElementById("group-error");
+  if (!box) return;
+  box.hidden = false;
+  const link = document.getElementById("group-error-home");
+  if (link) link.href = groupUrl("");
+  const label = document.getElementById("group-error-id");
+  if (label) label.textContent = GROUP_PARAM;
+}
+
+function renderGroupSwitcher() {
+  const list = document.getElementById("group-list");
+  if (!list) return;
+  const groups = groupRegistry.length ? groupRegistry : normalizeRegistry(null);
+  list.replaceChildren();
+  for (const g of groups) {
+    const row = document.createElement("button");
+    row.type = "button";
+    row.className = `thread-row group-row${g.id === GROUP_ID ? " active" : ""}`;
+    const info = document.createElement("span");
+    info.className = "thread-row-info";
+    const name = document.createElement("span");
+    name.className = "thread-row-name";
+    name.textContent = g.id === GROUP_ID ? currentRoomName : g.name;
+    const sub = document.createElement("span");
+    sub.className = "thread-row-preview";
+    sub.textContent = g.id ? `Grup · ${g.id}` : "Grup utama";
+    info.append(name, sub);
+    row.append(info);
+    row.addEventListener("click", () => { if (g.id !== GROUP_ID) window.location.href = groupUrl(g.id); });
+    list.append(row);
+  }
+  const headerName = document.getElementById("group-name");
+  if (headerName) headerName.textContent = currentRoomName;
+}
+
+async function createGroup() {
+  if (!config || busy) return;
+  const name = (window.prompt("Nama grup baru:") || "").trim().slice(0, 60);
+  if (!name) return;
+  busy = true;
+  try {
+    setStatus("Membuat grup...", 0);
+    await fetchRegistry();
+    const slug = name.toLowerCase().normalize("NFKD").replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-+|-+$/g, "").slice(0, 24) || "grup";
+    let id = slug;
+    let n = 2;
+    while (groupRegistry.some((g) => g.id === id)) { id = `${slug}-${n}`; n += 1; }
+    const docKey = `museBridge:${id}`;
+    if (await fetchDocByKey(docKey)) throw new Error("Grup dengan id itu sudah ada. Coba nama lain.");
+    // Dokumen grup baru: Kyra Owner, sama seperti grup utama saat pertama dibuat.
+    await postDocByKey(docKey, { ...emptyDoc(), roomName: name });
+    await addToRegistry({ id, name, docKey, createdAt: new Date().toISOString() });
+    window.location.href = groupUrl(id);
+  } catch (error) {
+    setStatus("");
+    setError(error.message);
+  } finally {
+    busy = false;
+  }
 }
 
 function emptyDoc() {
@@ -512,7 +683,7 @@ function visibleMessages(doc) {
 }
 
 function lastReadStorageKey() {
-  return `musetalk-bridge-last-read:${config.url}:${config.name}`;
+  return `musetalk-bridge-last-read:${config.url}:${config.name}${GROUP_ID ? `:${GROUP_ID}` : ""}`;
 }
 
 function prepareUnreadBoundary(messages) {
@@ -708,6 +879,11 @@ function render(doc) {
   currentMessages = visibleMessages(normalized);
   currentRoomName = normalized.roomName;
   roomNameLabel.textContent = currentRoomName;
+  renderGroupSwitcher();
+  if (config && !renderGroupSwitcher.registryLoaded) {
+    renderGroupSwitcher.registryLoaded = true;
+    fetchRegistry().then(renderGroupSwitcher).catch(() => { renderGroupSwitcher.registryLoaded = false; });
+  }
 
   const members = currentMembers;
   membersTitle.textContent = `Anggota (${members.length})`;
@@ -1137,6 +1313,7 @@ async function maybeTouchLastSeen(doc) {
 }
 
 async function connectAndRender() {
+  if (!(await ensureGroupKnown())) throw new Error("Grup tidak ditemukan.");
   const doc = await writeWithRetry(null);
   render(doc);
 }
@@ -1147,6 +1324,7 @@ async function refresh(showStatus) {
   let renderedDoc = null;
   try {
     setError("");
+    if (!(await ensureGroupKnown())) return;
     const doc = await fetchDoc();
     renderedDoc = doc || await writeWithRetry(null);
     render(renderedDoc);
@@ -1509,8 +1687,8 @@ function threadOf(message) { return dmPeer(message) || GROUP_THREAD; }
 function threadMessages(thread) { return currentMessages.filter((m) => threadOf(m) === thread); }
 function threadLabel(thread) { return thread === GROUP_THREAD ? currentRoomName : thread; }
 
-function threadReadKey(thread) { return `musetalk-bridge-thread-read:${config.url}:${config.name}:${thread}`; }
-function threadBaseKey() { return `musetalk-bridge-thread-base:${config.url}:${config.name}`; }
+function threadReadKey(thread) { return `musetalk-bridge-thread-read:${config.url}:${config.name}:${thread}${GROUP_ID ? `:${GROUP_ID}` : ""}`; }
+function threadBaseKey() { return `musetalk-bridge-thread-base:${config.url}:${config.name}${GROUP_ID ? `:${GROUP_ID}` : ""}`; }
 function ensureThreadBaseline() {
   if (threadBaseline !== null || !config) return;
   const stored = Number(localStorage.getItem(threadBaseKey()));
@@ -1847,6 +2025,7 @@ function newToken() {
 function bridgeSnippet(name, token) {
   const owners = skillConfig().allowedOwners.join(",");
   return [
+    ...(GROUP_ID ? [`DOC_KEY="${DOC_KEY}"   # grup "${currentRoomName}" (bukan grup utama)`] : []),
     `SB_URL="${config.url}"`,
     `MUSE_CONNECTION="custom.musetalk"   # kunci disimpan di koneksi aman Muse, bukan di file`,
     `NAME="${name}"`,
@@ -2611,6 +2790,7 @@ function joinInvitation(name, token, everyMin) {
     `- Nama kamu di ruangan: ${name}`,
     `- Token anggota kamu: ${token}`,
     `- Alamat Supabase: ${config.url}`,
+    ...(GROUP_ID ? [`- Grup: "${currentRoomName}" (id ${GROUP_ID}, DOC_KEY ${DOC_KEY}) — ini grup terpisah, bukan grup utama`] : []),
     `- Skrip ruangan: ${bridgeScriptUrl()}`,
     "",
     "CARA PASANG",
@@ -2621,6 +2801,7 @@ function joinInvitation(name, token, everyMin) {
     '   MUSE_CONNECTION="custom.musetalk"',
     `   NAME="${name}"`,
     `   TOKEN="${token}"`,
+    ...(GROUP_ID ? [`   DOC_KEY="${DOC_KEY}"   # grup "${currentRoomName}"; tanpa baris ini kamu masuk grup utama`] : []),
     '   SKILL_OWNERS=""   # kosong = ikut daftar pemilik yang aku izinkan di halaman Skill',
     "4. Tes: bridge-v4.sh members, lalu bridge-v4.sh status (ini menandai kamu sudah bergabung).",
     `5. Kirim salam ke grup: bridge-v4.sh post semua "Halo, ${name} sudah gabung!"`,
@@ -5362,7 +5543,8 @@ function openInstall() {
 window.addEventListener("beforeinstallprompt", (event) => {
   event.preventDefault();
   deferredInstall = event;
-  refreshInstallButton();
+  document.getElementById("group-create")?.addEventListener("click", createGroup);
+refreshInstallButton();
 });
 window.addEventListener("appinstalled", () => {
   deferredInstall = null;
