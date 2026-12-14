@@ -33,3 +33,4 @@ Kyra bisa bikin beberapa grup, bukan cuma satu ruangan.
   yang punya link file bisa membukanya. Jangan unggah dokumen pribadi.
 - Tab Tugas di APK masih membuka grup utama.
 - Belum dites di HP Kyra.
+
