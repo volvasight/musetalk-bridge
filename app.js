@@ -2350,6 +2350,10 @@ const GH_RAW = "https://raw.githubusercontent.com";
 const DEFAULT_SKILL_REPO = "volvasight/muse-skills";
 const DEFAULT_SKILL_OWNERS = ["volvasight"];
 const SKILL_PATH_RE = /^(?!.*(?:^|\/)\.)[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+){0,2}$/;
+// v4.15.1: a repo whose SKILL.md sits at the repo root is one skill whose
+// path marker is "." (catalog/assignments/ids keep "owner/repo::.").
+const ROOT_SKILL_PATH = ".";
+function isSkillPath(path) { return path === ROOT_SKILL_PATH || SKILL_PATH_RE.test(path); }
 const REPO_RE = /^([A-Za-z0-9][A-Za-z0-9-]{0,38})\/([A-Za-z0-9._-]{1,100})$/;
 const OWNER_RE = /^[A-Za-z0-9][A-Za-z0-9-]{0,38}$/;
 const BRANCH_RE = /^(?!.*\.\.)[A-Za-z0-9._\/-]{1,100}$/;
@@ -2360,7 +2364,7 @@ let assignDraft = null;  // { agentName: Set(skillPath) }
 
 function cleanCatalog(list) {
   return Array.isArray(list)
-    ? list.filter((skill) => skill && typeof skill.path === "string" && SKILL_PATH_RE.test(skill.path))
+    ? list.filter((skill) => skill && typeof skill.path === "string" && isSkillPath(skill.path))
     : [];
 }
 // v4.14 (Fase 5): riwayat versi skill di doc.skills.history[] — tiap
@@ -2457,7 +2461,7 @@ function skillConfig(doc) {
   const assignments = {};
   if (cfg.assignments && typeof cfg.assignments === "object" && !Array.isArray(cfg.assignments)) {
     for (const [agent, list] of Object.entries(cfg.assignments)) {
-      if (Array.isArray(list)) assignments[agent] = list.filter((path) => typeof path === "string" && SKILL_PATH_RE.test(path));
+      if (Array.isArray(list)) assignments[agent] = list.filter((path) => typeof path === "string" && isSkillPath(path));
     }
   }
   const legacy = {
@@ -2497,7 +2501,7 @@ function skillConfig(doc) {
       const ids = list.filter((id) => {
         if (typeof id !== "string") return false;
         const { repo, path } = splitSkillId(id);
-        return (repo === PENDING_REPO || REPO_RE.test(repo)) && SKILL_PATH_RE.test(path);
+        return (repo === PENDING_REPO || REPO_RE.test(repo)) && isSkillPath(path);
       });
       if (ids.length) assign[agent] = [...new Set(ids)];
     }
@@ -2576,7 +2580,7 @@ function ownerAllowed(repo, owners) {
   return Boolean(match && owners.some((owner) => owner.toLowerCase() === match[1].toLowerCase()));
 }
 function shortSha(sha) { return sha ? String(sha).slice(0, 7) : "—"; }
-function skillBase(path) { return String(path || "").split("/").pop(); }
+function skillBase(path) { return path === ROOT_SKILL_PATH ? "skill root" : String(path || "").split("/").pop(); }
 function agentStatus(member) {
   const status = member && member.status;
   return status && typeof status === "object" && !Array.isArray(status) ? status : {};
@@ -2881,15 +2885,18 @@ async function fetchSkillsFromGitHub(settings) {
   const entries = Array.isArray(tree && tree.tree) ? tree.tree : [];
   const skills = [];
   for (const entry of entries) {
-    if (!entry || entry.type !== "blob" || !/\/SKILL\.md$/.test(entry.path || "")) continue;
-    const dir = entry.path.slice(0, -"/SKILL.md".length);
-    if (!SKILL_PATH_RE.test(dir)) continue;
-    const files = entries.filter((item) => item && item.type === "blob" && String(item.path).startsWith(`${dir}/`));
+    if (!entry || entry.type !== "blob" || !/(^|\/)SKILL\.md$/.test(entry.path || "")) continue;
+    // v4.15.1: SKILL.md at the repo root = the whole repo is one skill.
+    const dir = entry.path === "SKILL.md" ? ROOT_SKILL_PATH : entry.path.slice(0, -"/SKILL.md".length);
+    if (!isSkillPath(dir)) continue;
+    const files = dir === ROOT_SKILL_PATH
+      ? entries.filter((item) => item && item.type === "blob")
+      : entries.filter((item) => item && item.type === "blob" && String(item.path).startsWith(`${dir}/`));
     // v4.9.4: keep the file list so agents can sync from
     // raw.githubusercontent.com without api.github.com (60/hr unauthenticated
     // limit, shared by every agent on the same cloud IP). Symlinks excluded.
     const list = files.filter((item) => item.mode !== "120000")
-      .map((item) => [String(item.path).slice(dir.length + 1), Number(item.size) || 0])
+      .map((item) => [dir === ROOT_SKILL_PATH ? String(item.path) : String(item.path).slice(dir.length + 1), Number(item.size) || 0])
       .filter(([rel]) => rel && !rel.includes(".."))
       .slice(0, 400);
     skills.push({ path: dir, files: files.length, bytes: files.reduce((sum, item) => sum + (Number(item.size) || 0), 0), list });
@@ -2899,12 +2906,12 @@ async function fetchSkillsFromGitHub(settings) {
   // SKILL.md headers come from raw.githubusercontent.com (not the rate-limited API).
   await Promise.all(skills.map(async (skill) => {
     try {
-      const encoded = skill.path.split("/").map(encodeURIComponent).join("/");
-      const meta = parseFrontmatter(await ghFetch(`${GH_RAW}/${owner}/${repo}/${sha}/${encoded}/SKILL.md`, true));
-      skill.name = meta.name || skillBase(skill.path);
+      const encoded = skill.path === ROOT_SKILL_PATH ? "" : skill.path.split("/").map(encodeURIComponent).join("/") + "/";
+      const meta = parseFrontmatter(await ghFetch(`${GH_RAW}/${owner}/${repo}/${sha}/${encoded}SKILL.md`, true));
+      skill.name = meta.name || (skill.path === ROOT_SKILL_PATH ? repo : skillBase(skill.path));
       skill.description = meta.description || "";
     } catch (_) {
-      skill.name = skillBase(skill.path);
+      skill.name = skill.path === ROOT_SKILL_PATH ? repo : skillBase(skill.path);
       skill.description = "(SKILL.md tidak terbaca)";
     }
   }));
@@ -2964,7 +2971,7 @@ function skillCard(skill, repo, agents, assignable) {
   const title = document.createElement("strong");
   title.textContent = skill.name || skillBase(skill.path);
   const path = document.createElement("code");
-  path.textContent = skill.path;
+  path.textContent = skill.path === ROOT_SKILL_PATH ? "(root repo)" : skill.path;
   head.append(title, path);
   card.append(head);
   if (skill.description) {
@@ -3123,7 +3130,7 @@ function renderSkillPage() {
     heading.className = "cat-label skill-group-label";
     heading.textContent = `Pratinjau ${skillView.repo} @ ${shortSha(skillView.sha)} — setujui dulu untuk menugaskan`;
     group.append(heading);
-    if (!skillView.skills.length) skillLine(group, "Tidak ada skill di versi ini. Tiap skill = satu folder berisi SKILL.md.", "is-warn");
+    if (!skillView.skills.length) skillLine(group, "Tidak ada skill di versi ini. Tiap skill = satu folder berisi SKILL.md, atau SKILL.md di root repo.", "is-warn");
     for (const skill of skillView.skills) group.append(skillCard(skill, skillView.repo, agents, false));
     list.append(group);
   }
