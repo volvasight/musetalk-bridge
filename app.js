@@ -96,6 +96,12 @@ let openEmojiMessageKey = null;
 let knownMessageKeys = null;
 let unreadAfterId = null;
 let unreadBoundaryReady = false;
+// v4.15.2 performa: hanya N pesan terakhir thread yang dibangun jadi DOM;
+// "Muat pesan lama" menambah jendela per N. Render berat dilewati bila
+// tanda tangan dokumen tidak berubah (refresh 12 detik tidak membangun ulang).
+const MESSAGE_WINDOW = 100;
+let messageWindowSize = MESSAGE_WINDOW;
+let lastRenderSignature = null;
 let lastSeenWriteAt = 0;
 let notificationsEnabled = localStorage.getItem(NOTIFICATION_KEY) === "on";
 
@@ -872,8 +878,66 @@ function messageActions(message, own) {
   return actions;
 }
 
-function render(doc) {
+// Tanda tangan murah untuk melewati render berat saat refresh tidak membawa
+// perubahan: seq + ringkasan pesan (jumlah, id terakhir, terhapus, reaksi)
+// + JSON bagian kecil dokumen (tugas/skill/goal/rutinitas/anggota tanpa
+// lastSeen). Kehadiran online diperbarui ringan terpisah.
+function renderSignature(normalized) {
+  let deleted = 0, reactions = 0, maxId = 0;
+  for (const m of normalized.messages) {
+    if (m.deleted) deleted++;
+    if (m.reactions) reactions += Object.keys(m.reactions).length;
+    const id = Number(m.id) || 0;
+    if (id > maxId) maxId = id;
+  }
+  const members = normalized.members.map((m) => {
+    const copy = { ...m };
+    delete copy.lastSeen;
+    return copy;
+  });
+  return [
+    normalized.seq, normalized.messages.length, maxId, deleted, reactions,
+    normalized.roomName, activeThread, messageWindowSize,
+    replyToMessage ? messageKey(replyToMessage) : "",
+    openEmojiMessageKey || "",
+    searchPanel.hidden ? "" : searchInput.value,
+    skillModal && !skillModal.hidden ? "skill" : "",
+    JSON.stringify(members),
+    JSON.stringify(normalized.tasks || []),
+    JSON.stringify(normalized.goals || []),
+    JSON.stringify(normalized.routines || []),
+    JSON.stringify(normalized.skills || {}),
+    JSON.stringify(normalized.quotaGuard || {}),
+    JSON.stringify(normalized.removedMembers || [])
+  ].join("|");
+}
+
+function updatePresenceLight(members) {
+  const items = membersList.querySelectorAll(".member-item");
+  if (items.length !== members.length) return false;
+  members.forEach((member, index) => {
+    const presence = presenceLabel(member);
+    const item = items[index];
+    const dot = item.querySelector(".presence-dot");
+    if (dot) dot.className = `presence-dot${presence.online ? " online" : ""} is-${presence.state}`;
+    const stateLine = item.querySelector(".member-state-line");
+    if (stateLine) stateLine.textContent = presence.text;
+    item.className = `member-item state-${presence.state}`;
+  });
+  return true;
+}
+
+function render(doc, opts = {}) {
   const normalized = normalizeDoc(doc);
+  const signature = renderSignature(normalized);
+  if (!opts.force && signature === lastRenderSignature && currentDoc) {
+    currentDoc = normalized;
+    currentMembers = normalized.members.filter((member) => member && member.name && !isTombstoned(normalized, member));
+    currentMessages = visibleMessages(normalized);
+    updatePresenceLight(currentMembers);
+    return;
+  }
+  lastRenderSignature = signature;
   currentDoc = normalized;
   currentMembers = normalized.members.filter((member) => member && member.name && !isTombstoned(normalized, member));
   currentMessages = visibleMessages(normalized);
@@ -965,11 +1029,28 @@ function render(doc) {
   const nearBottom =
     chatViewport.scrollHeight - chatViewport.scrollTop - chatViewport.clientHeight < 140;
   const previousScrollTop = chatViewport.scrollTop;
+  const previousScrollHeight = chatViewport.scrollHeight;
   messagesList.replaceChildren();
   const byId = new Map(currentMessages.map((message) => [Number(message.id), message]));
   let unreadDividerShown = false;
+  // v4.15.2: bangun DOM hanya untuk jendela pesan terakhir; sisanya dimuat
+  // bertahap lewat tombol di atas. Divider belum-dibaca tetap muncul di
+  // batasnya (atau di atas jendela bila batasnya lebih lama dari jendela).
+  const hiddenOlder = Math.max(0, viewMessages.length - messageWindowSize);
+  const shownMessages = hiddenOlder ? viewMessages.slice(hiddenOlder) : viewMessages;
+  if (hiddenOlder) {
+    const more = document.createElement("button");
+    more.type = "button";
+    more.className = "load-older-btn";
+    more.textContent = `Muat pesan lama (${hiddenOlder} lagi)`;
+    more.addEventListener("click", () => {
+      messageWindowSize += MESSAGE_WINDOW;
+      render(currentDoc, { force: true, keepScrollAnchor: true });
+    });
+    messagesList.append(more);
+  }
 
-  for (const message of viewMessages) {
+  for (const message of shownMessages) {
     if (!unreadDividerShown && unreadAfterId !== null && Number(message.id) > unreadAfterId) {
       const divider = document.createElement("div");
       divider.className = "unread-divider";
@@ -1057,7 +1138,9 @@ function render(doc) {
     empty.append(text);
     messagesList.append(empty);
   }
-  if (nearBottom) chatViewport.scrollTop = chatViewport.scrollHeight;
+  if (opts.keepScrollAnchor) {
+    chatViewport.scrollTop = previousScrollTop + (chatViewport.scrollHeight - previousScrollHeight);
+  } else if (nearBottom) chatViewport.scrollTop = chatViewport.scrollHeight;
   else chatViewport.scrollTop = previousScrollTop;
   markThreadRead(activeThread, viewMessages);
   renderSearchResults();
@@ -1235,8 +1318,17 @@ function renderSearchResults() {
 }
 
 function jumpToMessage(message) {
-  const target = messagesList.querySelector(`[data-message-key="${CSS.escape(messageKey(message))}"]`);
-  if (!target) return;
+  let target = messagesList.querySelector(`[data-message-key="${CSS.escape(messageKey(message))}"]`);
+  if (!target) {
+    // v4.15.2: pesan tujuan di luar jendela — perluas jendela sampai memuatnya.
+    const thread = threadMessages(activeThread);
+    const index = thread.findIndex((m) => messageKey(m) === messageKey(message));
+    if (index < 0) return;
+    messageWindowSize = Math.max(messageWindowSize, thread.length - index);
+    render(currentDoc, { force: true });
+    target = messagesList.querySelector(`[data-message-key="${CSS.escape(messageKey(message))}"]`);
+    if (!target) return;
+  }
   target.scrollIntoView({ behavior: "smooth", block: "center" });
   target.classList.add("msg-flash");
   setTimeout(() => target.classList.remove("msg-flash"), 1800);
@@ -1374,6 +1466,8 @@ setupForm.addEventListener("submit", async (event) => {
     knownMessageKeys = null;
     unreadAfterId = null;
     unreadBoundaryReady = false;
+    messageWindowSize = MESSAGE_WINDOW;
+    lastRenderSignature = null;
     clearReply();
     await connectAndRender();
     localStorage.setItem(STORAGE_KEY, JSON.stringify(config));
@@ -1719,6 +1813,7 @@ function setThread(thread, jumpTo) {
   localStorage.setItem(THREAD_KEY, activeThread);
   broadcastMode = false;
   unreadBoundaryReady = false;
+  messageWindowSize = MESSAGE_WINDOW;
   pendingJump = jumpTo || null;
   clearReply();
   if (currentDoc) render(currentDoc);

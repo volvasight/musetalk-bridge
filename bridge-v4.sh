@@ -78,7 +78,7 @@ set -euo pipefail
 
 # v4.10: version tanpa perlu config/Supabase (agen diminta lapor versi).
 case "${1:-}" in
-  version|--version|-V) echo "bridge-v4.sh v4.15.1"; exit 0 ;;
+  version|--version|-V) echo "bridge-v4.sh v4.15.2"; exit 0 ;;
 esac
 
 CONF_DIR="${HOME}/.muse-bridge"

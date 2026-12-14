@@ -426,6 +426,7 @@ svg { flex-shrink: 0; }
 .emoji-pop.align-right { left: auto; right: 0; }
 .emoji-pop-btn { width: 40px; height: 40px; border-radius: 50%; font-size: 20px; display: grid; place-items: center; }
 
+.load-older-btn { align-self: center; margin: 4px auto 10px; padding: 8px 18px; border: 0; border-radius: 999px; color: var(--accent); background: var(--surface); box-shadow: var(--neu-raised-sm); font-size: 13px; font-weight: 700; cursor: pointer; }
 .unread-divider { display: flex; align-items: center; gap: 10px; color: var(--accent); font-size: 12px; font-weight: 700; letter-spacing: 0.05em; text-transform: uppercase; }
 .unread-divider::before, .unread-divider::after { content: ""; flex: 1; height: 1px; background: linear-gradient(90deg, transparent, var(--accent), transparent); opacity: 0.6; }
 .empty-state { margin: 18vh auto 0; padding: 22px 26px; border-radius: 24px; text-align: center; color: var(--text-2); background: var(--surface); box-shadow: var(--neu-inset); max-width: 320px; }
